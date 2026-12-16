@@ -44,8 +44,9 @@ Native GNOME Shell Extension für Ubuntu 24.04+ (kompatibel mit GNOME 45, 46, 47
     * Erkennung von Phased / Holdback-Updates.
     * Snap-Updates mit Konflikterkennung (z. B. laufendes Spotify/CUPS mit Beenden-Button).
     * Flatpak-Updates.
-    * GNOME-Extensions-Updates über `gext` (Dry-Run `gext update -n`, nur sichtbar wenn `gext` vorhanden ist); bei defektem `gext` (z. B. pipx nach Python-Sprung) Hinweis mit Reparatur-Button (`pipx reinstall gnome-extensions-cli`).
-    * AppImage-Updates über AM (nur sichtbar, wenn `am` installiert ist): Versionsvergleich `/opt/<app>/version` gegen die aktuelle Quelle, Aktualisierung per Menüeintrag im Terminal (`am -u`). Das Ergebnis wird zwischengespeichert (Standard: 1× täglich, einstellbar stündlich bis wöchentlich; ein Klick auf die Zeile „AppImages (AM)“ im Menü fragt neu ab).
+    * GNOME-Extensions-Updates über `gext` (Dry-Run `gext update -n`, nur sichtbar wenn `gext` vorhanden ist); bei defektem `gext` (z. B. pipx nach Python-Sprung) bietet das Aktualisieren-Fenster die Reparatur an (`pipx reinstall gnome-extensions-cli`).
+    * AppImage-Updates über AM (nur sichtbar, wenn `am` installiert ist): Versionsvergleich `/opt/<app>/version` gegen die aktuelle Quelle, Aktualisierung im Aktualisieren-Fenster (`am -u`). Das Ergebnis wird zwischengespeichert (Standard: 1× täglich, einstellbar stündlich bis wöchentlich; ein Klick auf die Zeile „AppImages (AM)“ im Menü fragt neu ab).
+    * Statistik der installierten APT-Updates (letzte 7 Tage, letzte 6 Monate mit Durchschnitt pro Tag) samt Sicherheitsanteil, aus `/var/log/apt/history.log*`. Den Sicherheitsanteil belegen Paketquelle, ESM-Version oder das installierte Changelog; er ist eine Untergrenze (Kernel und Fremdquellen kennzeichnen das dort meist nicht). CLI: `maintenance_backend.py --update-stats`.
     * Hinweis auf anstehenden Kernel-/Systemneustart (`/var/run/reboot-required`).
   * **Wartungsaktionen**:
     * 🚀 Starten des interaktiven Wartungsskripts `ubuntumaintenance.sh` im konfigurierten Terminal.
@@ -90,9 +91,13 @@ cd gnomeextension
 ```
 
 ### Aktualisieren-Fenster
-Der Menüeintrag „Aktualisieren …“ öffnet ein eigenes Fenster (GTK4/libadwaita, `update-window.js`, ohne Terminal). Es zeigt, was tatsächlich ansteht: APT, Kernel (je Version/Typ), Phasen-Updates, Snap, Firmware, Aufräumkandidaten sowie (nur Anzeige) Flatpak, GNOME-Extensions und AppImages. Die Daten liefert das Backend rein lesend (`maintenance_backend.py --update-plan`).
+Der Menüeintrag „System aktualisieren …“ öffnet ein eigenes Fenster (GTK4/libadwaita, `update-window.js`, ohne Terminal). Es zeigt, was tatsächlich ansteht: APT, Kernel (je Version/Typ), Phasen-Updates, Snap, Firmware, Aufräumkandidaten, Flatpak, GNOME-Extensions und AppImages. Die Daten liefert das Backend rein lesend (`maintenance_backend.py --update-plan`).
 
-Nach „Aktualisieren“ prüft das Backend die Auswahl (`--update-script`): frischer Plan, Trockenlauf des exakten Installationsbefehls und **Kernel-Schutz** (nicht erlaubte Kernel-Typen oder ein Kernel ohne passendes NVIDIA-Modul werden abgelehnt; zusätzlich Prüfung im Skript direkt vor der Installation). Nach einer Bestätigung mit vollständig sichtbarem Skript läuft es mit **einem** `pkexec` (eine Anmeldung); der Fortschritt erscheint im Fenster. Es ist kein Root-Code installiert, das Skript entsteht pro Lauf. Die Installation läuft mit `--no-install-recommends`; Phasen-Updates nur, wenn angehakt. Flatpak, GNOME-Extensions und AppImages folgen in einem weiteren Schritt.
+Nach „Aktualisieren“ prüft das Backend die Auswahl (`--update-script`): frischer Plan, Trockenlauf des exakten Installationsbefehls und **Kernel-Schutz** (nicht erlaubte Kernel-Typen oder ein Kernel ohne passendes NVIDIA-Modul werden abgelehnt; zusätzlich Prüfung im Skript direkt vor der Installation). Nach einer Bestätigung mit vollständig sichtbarem Skript läuft es mit **einem** `pkexec` (eine Anmeldung); der Fortschritt erscheint im Fenster. Es ist kein Root-Code installiert, das Skript entsteht pro Lauf. Die Installation läuft mit `--no-install-recommends`; Phasen-Updates nur, wenn angehakt. Flatpak, GNOME-Extensions und AppImages laufen danach als normaler Benutzer; bei GNOME-Extensions fragt die GNOME Shell je Extension einmal nach.
+
+Installiert wird erst, wenn alle Pakete geladen sind. Schlägt das Laden fehl (z. B. weil ein Ubuntu-Server noch nicht auf dem neuesten Stand ist, Fehler 404), folgen bis zu zwei weitere Versuche im Abstand von 20 Sekunden. Fehlt danach noch etwas, installiert das Fenster die vollständig geladenen Pakete und lässt den Rest offen; zusammengehörige Pakete (gleiche Quelle, Kernel und NVIDIA-Module) bleiben dabei zusammen.
+
+Nach einem Lauf prüft die Extension alle Update-Bereiche von selbst neu, auch bei noch offenem Fenster oder wenn der Bildschirm währenddessen gesperrt war. Auslöser ist die Markierungsdatei `~/.local/state/ubuntu-maintenance-indicator/last_update_run`.
 
 ### AppImages (AM): suchen, installieren, umziehen
 Die Einstellungsseite „AppImages (AM)“ (`am-page.js`, `am_tool.py`) arbeitet im Benutzerordner, ohne Administratorrechte:

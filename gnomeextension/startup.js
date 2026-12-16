@@ -52,6 +52,26 @@ export function cachePath() {
     return GLib.build_filenamev([GLib.get_user_state_dir(), 'ubuntu-maintenance-indicator', 'last_check.json']);
 }
 
+/** Markierung 'es wurde aktualisiert': das Aktualisieren-Fenster und Terminal-Läufe setzen sie, die Extension prüft dann neu. */
+export function markerPath() {
+    return GLib.build_filenamev([GLib.get_user_state_dir(), 'ubuntu-maintenance-indicator', 'last_update_run']);
+}
+
+export function touchMarker(path = markerPath()) {
+    GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o700);
+    GLib.file_set_contents(path, `${new Date().toISOString()}\n`);
+}
+
+/** Wurde nach der letzten gespeicherten Prüfung aktualisiert (z. B. während der Bildschirm gesperrt war)? */
+export function updatedSince(cacheAgeSec, path = markerPath()) {
+    try {
+        const info = Gio.File.new_for_path(path).query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null);
+        return GLib.get_real_time() / 1e6 - info.get_attribute_uint64('time::modified') <= cacheAgeSec;
+    } catch (e) {
+        return false;
+    }
+}
+
 /** Letzte Prüfung aus dem Zwischenspeicher: { data, ageSec } oder null (fehlt, zu alt, kaputt, unvollständig). */
 export function loadCache(path) {
     try {

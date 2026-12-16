@@ -15,7 +15,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 import { UpdateChecker } from './updater.js';
-import { firstCheckDelay, isCalm, readTextFile, cachePath, loadCache, saveCache, CALM_RETRY_SECONDS, CALM_MAX_RETRIES } from './startup.js';
+import { firstCheckDelay, isCalm, readTextFile, cachePath, loadCache, saveCache, markerPath, updatedSince, CALM_RETRY_SECONDS, CALM_MAX_RETRIES } from './startup.js';
 
 // ==============================================================================
 // Indicator Button Klasse (Zero-Jitter Top-Bar)
@@ -138,13 +138,16 @@ export default class UbuntuMaintenanceExtension extends Extension {
         const startupDelay = this._settings.get_int('startup-delay-seconds');
         this._scheduleStartupCheck(firstCheckDelay(cached ? cached.ageSec : null, intervalSec, startupDelay));
 
+        this._watchUpdateMarker();
+        if (cached && updatedSince(cached.ageSec)) this._scheduleRecheck(20);
+
         console.log(`[ubuntu-maintenance] Extension ${this.uuid} aktiviert (v${this._currentVersion}).`);
     }
 
     disable() {
-        if (this._updateWindowCancel) {
-            this._updateWindowCancel.cancel();
-            this._updateWindowCancel = null;
+        if (this._markerMonitor) {
+            this._markerMonitor.cancel();
+            this._markerMonitor = null;
         }
         if (this._recheckTimeoutId) {
             GLib.source_remove(this._recheckTimeoutId);
@@ -395,12 +398,14 @@ export default class UbuntuMaintenanceExtension extends Extension {
         for (const c of part.checked || [])
             data.updates[c] = part[c];
         if (part.reboot) data.updates.reboot = part.reboot;
+        if (part.stats) data.updates.stats = part.stats;
         // Zeitpunkt je Bereich merken (Fußzeile 'Zuletzt geprüft' im Ausklapp-Fenster)
         data.checked_at = { ...(data.checked_at || {}) };
         if (part.timestamp) {
             for (const c of part.checked || [])
                 data.checked_at[c] = part.timestamp;
             if (part.reboot) data.checked_at.reboot = part.timestamp;
+            if (part.stats) data.checked_at.stats = part.timestamp;
         }
         if (part.blocked_snaps) data.blocked_snaps = part.blocked_snaps;
         const u = data.updates;
@@ -753,7 +758,7 @@ export default class UbuntuMaintenanceExtension extends Extension {
                     listContainer.add_child(new St.Label({ text: `Stand: ${when} (Prüfintervall ${ai.interval_hours} h, Klick auf die Zeile „AppImages (AM)“ fragt neu ab)`, style: `color: ${dimmedColor}; font-size: 10px; margin-top: 8px;` }));
                 }
                 if ((ai.count || 0) > 0) {
-                    listContainer.add_child(new St.Label({ text: 'Aktualisieren: Menüeintrag „AppImages aktualisieren“ unten im Hauptmenü.', style: `color: ${dimmedColor}; font-size: 10px; margin-top: 8px;` }));
+                    listContainer.add_child(new St.Label({ text: 'Aktualisieren: „System aktualisieren …“ im Hauptmenü.', style: `color: ${dimmedColor}; font-size: 10px; margin-top: 8px;` }));
                 }
             }
             sidecar.add_child(listContainer);
@@ -770,7 +775,7 @@ export default class UbuntuMaintenanceExtension extends Extension {
                 const hint = new St.Label({ text: 'Typische Ursache: pipx-Umgebung nach einem Python-Sprung (z. B. Ubuntu 24.04 → 26.04).', style: `color: ${dimmedColor}; font-size: 10px; margin-top: 4px;` });
                 hint.clutter_text.set_line_wrap(true);
                 listContainer.add_child(hint);
-                listContainer.add_child(new St.Label({ text: 'Reparieren: Menüeintrag „gext reparieren“ unten im Hauptmenü.', style: `color: ${dimmedColor}; font-size: 10px; margin-top: 8px;` }));
+                listContainer.add_child(new St.Label({ text: 'Reparieren: „System aktualisieren …“ im Hauptmenü.', style: `color: ${dimmedColor}; font-size: 10px; margin-top: 8px;` }));
             } else if (exts.length === 0) {
                 listContainer.add_child(new St.Label({ text: 'Keine Extensions von extensions.gnome.org gefunden.', style: `color: ${dimmedColor}; font-size: 11px;` }));
             } else {
@@ -784,7 +789,7 @@ export default class UbuntuMaintenanceExtension extends Extension {
                     listContainer.add_child(rowBox);
                 });
                 if ((gx.count || 0) > 0) {
-                    listContainer.add_child(new St.Label({ text: 'Aktualisieren: Menüeintrag „GNOME Extensions aktualisieren“ unten im Hauptmenü.', style: `color: ${dimmedColor}; font-size: 10px; margin-top: 8px;` }));
+                    listContainer.add_child(new St.Label({ text: 'Aktualisieren: „System aktualisieren …“ im Hauptmenü.', style: `color: ${dimmedColor}; font-size: 10px; margin-top: 8px;` }));
                 }
             }
             sidecar.add_child(listContainer);
@@ -802,6 +807,9 @@ export default class UbuntuMaintenanceExtension extends Extension {
                 listContainer.add_child(new St.Label({ text: `Aktualisierungen verfügbar für:\n${devs.join('\n')}`, style: `color: ${statusOrange}; font-size: 11px;` }));
             }
             sidecar.add_child(listContainer);
+
+        } else if (type === 'stats') {
+            this._populateStatsSidecar(sidecar, up.stats || {}, isDark, textColor, dimmedColor);
 
         } else if (type === 'rkhunter') {
             const rk = sec.rkhunter || {};
@@ -949,6 +957,59 @@ export default class UbuntuMaintenanceExtension extends Extension {
                 }));
             }
         }
+    }
+
+    // Balken: Sicherheitsanteil (blau) und übrige Updates (grau), je Block auf den größten Wert skaliert
+    _populateStatsSidecar(sidecar, stats, isDark, textColor, dimmedColor) {
+        const secColor = isDark ? '#78aeed' : '#1c71d8';
+        const restColor = isDark ? 'rgba(255, 255, 255, 0.28)' : 'rgba(0, 0, 0, 0.22)';
+        const BAR = 150;
+        this._addSidecarHeader(sidecar, 'x-office-calendar-symbolic', 'Installierte APT-Updates', 'Pakete, davon Sicherheitsupdates', textColor, dimmedColor);
+
+        const label = (text, color, width, right = false, bold = false) => new St.Label({
+            text, y_align: Clutter.ActorAlign.CENTER,
+            style: `color: ${color}; font-size: 11px; font-weight: ${bold ? 700 : 500}; font-feature-settings: "tnum"; width: ${width}px;${right ? ' text-align: right;' : ''}`,
+        });
+        const block = (title, lastTitle, rows) => {
+            const head = new St.BoxLayout({ vertical: false, style: 'margin-top: 10px; margin-bottom: 2px;' });
+            head.add_child(label(title, textColor, 62 + BAR + 8, false, true));
+            head.add_child(label('Gesamt', dimmedColor, 48, true));
+            head.add_child(label('Sicherh.', dimmedColor, 54, true));
+            if (lastTitle) head.add_child(label(lastTitle, dimmedColor, 44, true));
+            sidecar.add_child(head);
+            const max = Math.max(1, ...rows.map(r => r.total));
+            for (const r of rows) {
+                const row = new St.BoxLayout({ vertical: false, y_align: Clutter.ActorAlign.CENTER, style: 'margin-top: 2px; margin-bottom: 2px;' });
+                row.add_child(label(r.name, textColor, 62));
+                const bar = new St.BoxLayout({ vertical: false, y_align: Clutter.ActorAlign.CENTER, style: `width: ${BAR}px; margin-right: 8px;` });
+                const full = r.total > 0 ? Math.max(2, Math.round(BAR * r.total / max)) : 0;
+                const secW = r.total > 0 ? Math.round(full * r.security / r.total) : 0;
+                for (const [w, c] of [[secW, secColor], [full - secW, restColor]])
+                    if (w > 0) bar.add_child(new St.Widget({ style: `background-color: ${c}; width: ${w}px; height: 8px;` }));
+                row.add_child(bar);
+                row.add_child(label(String(r.total), r.total ? textColor : dimmedColor, 48, true));
+                row.add_child(label(String(r.security), r.security ? secColor : dimmedColor, 54, true));
+                if (lastTitle) row.add_child(label(r.extra, textColor, 44, true));
+                sidecar.add_child(row);
+            }
+        };
+        const WD = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
+        const MON = ['Jan', 'Feb', 'Mär', 'Apr', 'Mai', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dez'];
+        block('Letzte 7 Tage', '', (stats.days || []).map(d => {
+            const [y, m, t] = d.date.split('-').map(Number);
+            return { ...d, name: `${WD[new Date(y, m - 1, t).getDay()]} ${d.date.slice(8)}.${d.date.slice(5, 7)}.` };
+        }));
+        block('Letzte 6 Monate', 'Ø/Tag', (stats.months || []).map(m => ({
+            ...m, name: `${MON[Number(m.month.slice(5)) - 1]} ${m.month.slice(0, 4)}`, extra: m.per_day.toFixed(1).replace('.', ',') })));
+
+        const note = new St.Label({
+            text: 'Blau: Sicherheitsupdates, belegt durch Paketquelle oder Changelog.\n' +
+                'Der Anteil ist eine Untergrenze: Kernel und Fremdquellen (z. B. Browser)\n' +
+                'kennzeichnen Sicherheit dort meist nicht.',
+            style: `color: ${dimmedColor}; font-size: 10px; margin-top: 10px;`,
+        });
+        note.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        sidecar.add_child(note);
     }
 
     // Zeitpunkt der letzten Prüfung eines Bereichs als 'TT.MM. HH:MM' (Teilprüfung, sonst Vollprüfung)
@@ -1314,12 +1375,13 @@ export default class UbuntuMaintenanceExtension extends Extension {
 
         // Zeile 1: APT Pakete
         const aptSec = apt.security || 0;
-        const aptNorm = apt.total || 0;
+        const aptTotal = apt.total || 0;
+        const aptNorm = Math.max(0, aptTotal - aptSec);
         let aptText = '{Alles aktuell}';
         let aptCol = statusGreen;
-        if (aptNorm > 0) {
+        if (aptTotal > 0) {
             aptCol = aptSec > 0 ? statusRed : statusOrange;
-            aptText = aptSec > 0 ? `{${aptSec} Sicherheit, ${aptNorm} Regulär}` : `{${aptNorm} Updates}`;
+            aptText = aptSec > 0 ? (aptNorm > 0 ? `{${aptSec} Sicherheit, ${aptNorm} Regulär}` : `{${aptSec} Sicherheit}`) : `{${aptTotal} Updates}`;
         }
         const aptRow = this._createInteractiveRow(this._rowIcon('apt', 'package-x-generic-symbolic'), 'APT Pakete', aptText, aptCol, textColor, 'apt', isDark, '', () => this._checkUpdateCategories(['apt']));
         card3Box.add_child(aptRow);
@@ -1436,6 +1498,13 @@ export default class UbuntuMaintenanceExtension extends Extension {
         );
         card3Box.add_child(fwRow);
 
+        // Zeile 5: Statistik der installierten APT-Updates (Details im Sidecar)
+        const stats = up.stats || {};
+        if (stats.available) {
+            card3Box.add_child(this._createInteractiveRow('x-office-calendar-symbolic', 'Installiert (7 Tage)',
+                `{${stats.week_total}, davon ${stats.week_security} Sicherheit}`, dimmedColor, textColor, 'stats', isDark));
+        }
+
         card3Item.add_child(card3Box);
         menu.addMenuItem(card3Item);
 
@@ -1444,33 +1513,7 @@ export default class UbuntuMaintenanceExtension extends Extension {
         // ======================================================================
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        // Kontextabhängige Aktionen als native Menüeinträge. Buttons im Sidecar sind nicht klickbar,
-        // weil das Sidecar außerhalb des modalen Menü-Grabs liegt und beim Verlassen der Zeile verschwindet.
-        if (appimages.available && (appimages.count || 0) > 0) {
-            const aiItem = new PopupMenu.PopupImageMenuItem(
-                `AppImages aktualisieren (${appimages.count})`,
-                'package-x-generic-symbolic'
-            );
-            aiItem.connect('activate', () => this._launchTerminal('am -u'));
-            menu.addMenuItem(aiItem);
-        }
-
-        if (gext.available && gext.broken) {
-            const gxFixItem = new PopupMenu.PopupImageMenuItem(
-                'gext reparieren (pipx reinstall)',
-                'application-x-addon-symbolic'
-            );
-            gxFixItem.connect('activate', () => this._launchTerminal('pipx reinstall gnome-extensions-cli'));
-            menu.addMenuItem(gxFixItem);
-        } else if (gext.available && (gext.count || 0) > 0) {
-            const gxItem = new PopupMenu.PopupImageMenuItem(
-                `GNOME Extensions aktualisieren (${gext.count})`,
-                'application-x-addon-symbolic'
-            );
-            gxItem.connect('activate', () => this._launchTerminal('gext update'));
-            menu.addMenuItem(gxItem);
-        }
-
+        // Aktionen nur hier, nicht im Sidecar: es liegt außerhalb des modalen Menü-Grabs und ist nicht klickbar.
         const diagMenu = new PopupMenu.PopupSubMenuMenuItem('Diagnose für KI kopieren', true);
         diagMenu.icon.icon_name = 'edit-copy-symbolic';
         diagMenu.menu.addAction('RKHunter-Diagnose', () => this._copyRkhunterToClipboard());
@@ -1619,7 +1662,7 @@ export default class UbuntuMaintenanceExtension extends Extension {
         }
 
         const terminalCmd = this._terminalCommand();
-        const fullCmd = `${terminalCmd} bash -c "${scriptPath}; echo; read -r -p 'Fertig - Enter zum Schliessen ' _"`;
+        const fullCmd = `${terminalCmd} bash -c "${scriptPath}; date > '${markerPath()}'; echo; read -r -p 'Fertig - Enter zum Schliessen ' _"`;
         try {
             GLib.spawn_command_line_async(fullCmd);
         } catch (e) {
@@ -1696,45 +1739,50 @@ export default class UbuntuMaintenanceExtension extends Extension {
         }
     }
 
-    /** Aktualisieren-Fenster: eigene App (GTK4/libadwaita), getrennt von der Shell gestartet. Zeigt den Plan, installiert (noch) nichts. */
+    /** Aktualisieren-Fenster: eigene App (GTK4/libadwaita), getrennt von der Shell gestartet. */
     _openUpdateWindow() {
         const script = GLib.build_filenamev([this.path, 'update-window.js']);
         try {
             if (!GLib.file_test(script, GLib.FileTest.EXISTS))
                 throw new Error('update-window.js fehlt (bitte die Extension neu installieren)');
-            const proc = Gio.Subprocess.new(['/usr/bin/gjs', '-m', script], Gio.SubprocessFlags.NONE);
-            // Endet das Fenster nach einem Lauf (Rückgabecode 10), prüft das Menü die Bereiche neu. Das Fenster hat die
-            // AppImages bereits frisch abgefragt (Zwischenspeicher), deshalb hier ohne erzwungene Neuabfrage.
-            if (this._updateWindowCancel) this._updateWindowCancel.cancel();
-            const cancel = new Gio.Cancellable();
-            this._updateWindowCancel = cancel;
-            proc.wait_async(cancel, (p, res) => {
-                try { p.wait_finish(res); } catch (e) { return; }  // abgebrochen (Extension deaktiviert)
-                if (this._updateWindowCancel === cancel) this._updateWindowCancel = null;
-                if (p.get_if_exited() && p.get_exit_status() === 10)
-                    this._recheckAfterUpdateWindow();
-            });
+            // Nach einem Lauf setzt das Fenster die Markierungsdatei, siehe _watchUpdateMarker().
+            Gio.Subprocess.new(['/usr/bin/gjs', '-m', script], Gio.SubprocessFlags.NONE);
         } catch (e) {
             console.error(`[ubuntu-maintenance] Aktualisieren-Fenster nicht startbar: ${e.message}`);
             Main.notify('Aktualisieren', `Das Fenster konnte nicht gestartet werden: ${e.message}`);
         }
     }
 
-    // Nach einem Lauf im Aktualisieren-Fenster: betroffene Bereiche neu prüfen, damit das Menü den neuen Stand zeigt.
-    _recheckAfterUpdateWindow(retries = 6) {
-        const cats = ['apt', 'snap', 'flatpak', 'appimages', 'firmware'];
-        if (this._isChecking || cats.some(c => this._checkingCats.has(c))) {
-            // läuft gerade eine andere Prüfung: kurz warten und erneut versuchen
-            if (retries > 0) {
-                this._recheckTimeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
-                    this._recheckTimeoutId = null;
-                    this._recheckAfterUpdateWindow(retries - 1);
-                    return GLib.SOURCE_REMOVE;
-                });
-            }
-            return;
+    // Markierungsdatei 'es wurde aktualisiert' beobachten (Aktualisieren-Fenster, Wartungsskript). Eine Datei statt des
+    // Prozessendes: wirkt schon bei offenem Fenster und übersteht eine Bildschirmsperre (dann ist die Extension aus).
+    _watchUpdateMarker() {
+        const path = markerPath();
+        try {
+            GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o700);
+            this._markerMonitor = Gio.File.new_for_path(path).monitor_file(Gio.FileMonitorFlags.NONE, null);
+            this._markerMonitor.connect('changed', (_m, _f, _o, ev) => {
+                if (ev !== Gio.FileMonitorEvent.DELETED) this._scheduleRecheck(2);
+            });
+        } catch (e) {
+            console.error(`[ubuntu-maintenance] Markierungsdatei nicht beobachtbar: ${e.message}`);
         }
-        this._checkUpdateCategories(cats, false);
+    }
+
+    // Alle Update-Bereiche neu prüfen; läuft gerade eine andere Prüfung, im 5-Sekunden-Takt erneut versuchen.
+    _scheduleRecheck(delaySec, retries = 24) {
+        if (this._recheckTimeoutId) GLib.source_remove(this._recheckTimeoutId);
+        this._recheckTimeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, delaySec, () => {
+            this._recheckTimeoutId = null;
+            if (this._isChecking || this._checkingCats.size > 0) {
+                if (retries > 0) this._scheduleRecheck(5, retries - 1);
+                return GLib.SOURCE_REMOVE;
+            }
+            const u = this._lastData?.updates ?? {};
+            // ohne erzwungene AppImage-Abfrage: das Fenster hat den Zwischenspeicher gerade erneuert
+            this._checkUpdateCategories(['apt', 'snap', 'flatpak', 'firmware',
+                ...(u.appimages?.available ? ['appimages'] : []), ...(u.gext?.available ? ['gext'] : [])], false);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _launchTerminal(command) {

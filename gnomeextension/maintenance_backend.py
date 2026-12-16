@@ -9,14 +9,16 @@ import sys
 import os
 import re
 import json
+import calendar
 import glob
+import gzip
 import shlex
 import shutil
 import subprocess
 import time
 import urllib.request
 import concurrent.futures
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 DEFAULT_CONFIG_PATHS = [
     os.path.expanduser("~/.config/ubuntu-maintenance-indicator/maintenance.json"),
@@ -45,6 +47,7 @@ def check_apt():
         "security": 0,
         "total": 0,
         "packages": [],
+        "security_packages": [],
         "phased_count": 0,
         "phased_packages": [],
         "held_count": 0,
@@ -86,21 +89,13 @@ def check_apt():
         result["phased_count"] = len(result["phased_packages"])
         result["held_count"] = len(result["held_packages"])
         result["total"] = len(result["packages"])
-        result["normal"] = result["total"]
+        # Sicherheitsanteil aus der Paketquelle der Simulation ('…-security', auch ESM). apt-check lässt ESM-Apps weg.
+        result["security_packages"] = [{"name": p["name"], "old": p["old"], "new": p["new"]}
+                                       for p in parse_apt_sim(res.stdout)["inst"] if p["security"] and not p["is_new"]]
+        result["security"] = min(len(result["security_packages"]), result["total"])
+        result["normal"] = result["total"] - result["security"]
     except Exception:
         pass
-
-    # Quick security check via update-notifier if available
-    apt_check_bin = "/usr/lib/update-notifier/apt-check"
-    if os.path.isfile(apt_check_bin) and os.access(apt_check_bin, os.X_OK):
-        try:
-            res = subprocess.run([apt_check_bin], capture_output=True, text=True, timeout=4)
-            raw = (res.stderr or res.stdout).strip()
-            if ";" in raw:
-                parts = raw.split(";")
-                result["security"] = int(parts[1])
-        except Exception:
-            pass
 
     # Paket-Beschreibungen und Kernel-Erkennung
     all_pkgs = list(dict.fromkeys(result["packages"] + result["phased_packages"] + result["held_packages"]))
@@ -1422,10 +1417,18 @@ def build_update_plan(cfg, force_appimages=False, sim_override=None):
     groups.append({"id": "firmware", "title": "Firmware (fwupd)", "auth": "root", "items": fw_items,
                    "empty": "Keine Firmware-Updates.",
                    "warning": "Firmware nicht vorab angehakt. Bei Secure Boot mit Clevis/TPM2-Entsperrung kann ein Firmware-Update die Entsperrung ändern."})
-    groups.append({"id": "gext", "title": "GNOME-Extensions", "auth": "none", "empty": "Keine Extension-Updates.",
-                   "items": [{"id": f"gext:{e.get('uuid') or e.get('name')}", "name": e.get("name") or e.get("uuid"),
+    gext_items = [{"id": f"gext:{e.get('uuid') or e.get('name')}", "name": e.get("name") or e.get("uuid"),
                               "subtitle": e.get("version", ""), "selected": True, "selectable": True, "badge": None, "badge_kind": None}
-                             for e in gext_res.get("extensions", []) if e.get("state") == "update"]})
+                  for e in gext_res.get("extensions", []) if e.get("state") == "update"]
+    gext_note = "GNOME fragt bei jeder Extension einmal nach." if gext_items else ""
+    if gext_res.get("broken"):
+        can_fix = bool(shutil.which("pipx"))
+        gext_items = [{"id": "gextrepair:pipx", "name": "gext reparieren", "selected": can_fix, "selectable": can_fix,
+                       "subtitle": f"gext startet nicht ({gext_res.get('error') or 'unbekannter Fehler'}); Neuaufbau per pipx reinstall",
+                       "badge": "defekt", "badge_kind": "warn"}]
+        gext_note = "Danach werden die Extension-Updates wieder angezeigt." if can_fix else "pipx fehlt, Reparatur hier nicht möglich."
+    groups.append({"id": "gext", "title": "GNOME-Extensions", "auth": "none", "empty": "Keine Extension-Updates.",
+                   "items": gext_items, "note": gext_note})
     ai_items = []
     ai_blocked = 0
     for a in ai_res.get("apps", []):
@@ -1512,9 +1515,61 @@ def format_update_plan(plan):
 PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.:~_-]*$")
 SNAP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 FW_ID_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
+# Status-Fd 3 ist eine Kopie der Standardausgabe (exec 3>&1 im Skript). Mit 1 schließt apt seinen Haken
+# (z. B. RKHunter) die Standardausgabe: "echo: write error: Bad file descriptor".
 APT_RUN_OPTS = ["-y", "--no-install-recommends", "-o", "APT::Get::Always-Include-Phased-Updates=true",
                 "-o", "DPkg::Lock::Timeout=300", "-o", "Dpkg::Options::=--force-confdef",
-                "-o", "Dpkg::Options::=--force-confold", "-o", "APT::Status-Fd=1"]
+                "-o", "Dpkg::Options::=--force-confold", "-o", "APT::Status-Fd=3"]
+APT_RETRY_WAIT = 20  # Sekunden zwischen zwei Ladeversuchen
+
+# Bash-Funktionen des Installationsschritts: Kernel-Schutz und, wenn nach allen Ladeversuchen Pakete fehlen,
+# die Teilmenge, die vollständig geladen ist. Offen bleiben die fehlenden Pakete, alle Pakete derselben Quelle
+# (gleiche Version), alles, was sie braucht, und bei Kernel/NVIDIA immer die ganze Gruppe.
+APT_STEP_FUNCS = r"""
+kernel_guard() {  # $1 = Ausgabe von apt-get -s
+  local fl pkg a ok bad=0
+  while read -r fl pkg; do
+    [ -n "$fl" ] || continue
+    ok=0; for a in "${ALLOWED[@]}"; do [ "$fl" = "$a" ] && ok=1; done
+    if [ "$ok" = 0 ]; then echo "##ABORT Kernel-Typ nicht erlaubt: $pkg ($fl)"; bad=1; fi
+  done < <(printf '%s\n' "$1" | sed -nE 's/^Inst (linux-[a-z0-9.+-]*[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-([a-z][a-z0-9-]*)) .*/\2 \1/p')
+  return "$bad"
+}
+missing_files() { apt-get install --print-uris -o Debug::NoLocking=1 "${APT_OPTS[@]}" "$@" 2>/dev/null | awk "/^'/ {print \$2}"; }
+source_of() { dpkg-query -W -f '${source:Package}\n' "$1" 2>/dev/null | head -n 1; }
+is_kernel_group() { case "$1" in linux-*|*nvidia*) return 0;; esac; return 1; }
+split_loadable() {  # füllt KEEP und OPEN; Rückgabe 0 nur, wenn KEEP ohne Laden und ohne Entfernen installierbar ist
+  local f n p src kern=0 sim rest=()
+  local -A drop_name=() drop_src=()
+  KEEP=(); OPEN=()
+  while read -r f; do
+    [ -n "$f" ] || continue
+    n=${f%%_*}; drop_name[$n]=1
+    src=$(source_of "$n"); [ -n "$src" ] && drop_src[$src]=1
+    is_kernel_group "$n" && kern=1
+  done < <(missing_files "${INSTALL[@]}")
+  for p in "${INSTALL[@]}"; do
+    n=${p%%:*}; src=$(source_of "$n")
+    if [ -n "${drop_name[$n]:-}" ] || { [ -n "$src" ] && [ -n "${drop_src[$src]:-}" ]; }; then OPEN+=("$p"); else KEEP+=("$p"); fi
+  done
+  if [ "${#KEEP[@]}" -gt 0 ] && [ -n "$(missing_files "${KEEP[@]}")" ]; then
+    for p in "${KEEP[@]}"; do
+      if [ -n "$(missing_files "$p")" ]; then OPEN+=("$p"); is_kernel_group "$p" && kern=1; else rest+=("$p"); fi
+    done
+    KEEP=("${rest[@]}")
+  fi
+  if [ "$kern" = 1 ]; then
+    rest=()
+    for p in "${KEEP[@]}"; do if is_kernel_group "$p"; then OPEN+=("$p"); else rest+=("$p"); fi; done
+    KEEP=("${rest[@]}")
+  fi
+  [ "${#KEEP[@]}" -gt 0 ] || return 1
+  [ -z "$(missing_files "${KEEP[@]}")" ] || return 1
+  sim=$(apt-get -s -o Debug::NoLocking=true install --no-install-recommends -o APT::Get::Always-Include-Phased-Updates=true "${KEEP[@]}" 2>&1) || return 1
+  if printf '%s\n' "$sim" | grep -q '^Remv '; then return 1; fi
+  kernel_guard "$sim"
+}
+"""
 
 
 def _apt_sim_full(args, timeout=60):
@@ -1631,30 +1686,49 @@ def build_update_script(plan, selected_ids, cfg, sim=None):
     total = len(steps)
     L = ["set -u", "export PATH=/usr/sbin:/usr/bin:/sbin:/bin",
          "export DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=l LANG=C.UTF-8",
-         "exec 2>&1", "FAILED=0", f"ALLOWED=({allowed_words})",
+         "exec 2>&1 3>&1", "FAILED=0", "HOLD=0", f"ALLOWED=({allowed_words})",
          f"APT_OPTS=({opts})", ""]
     n = 0
     if install:
         n += 1
         pk = " ".join(q(x) for x in install)
         L += [f"echo '##STEP {n}/{total} Kernel-Schutz prüfen und Pakete installieren'",
-              f"INSTALL=({pk})",
+              f"INSTALL=({pk})", APT_STEP_FUNCS.strip("\n"),
               "SIM=$(apt-get -s -o Debug::NoLocking=true install --no-install-recommends -o APT::Get::Always-Include-Phased-Updates=true \"${INSTALL[@]}\" 2>&1)",
-              "BAD=0",
-              "while read -r fl pkg; do",
-              "  [ -n \"$fl\" ] || continue",
-              "  ok=0; for a in \"${ALLOWED[@]}\"; do [ \"$fl\" = \"$a\" ] && ok=1; done",
-              "  if [ \"$ok\" = 0 ]; then echo \"##ABORT Kernel-Typ nicht erlaubt: $pkg ($fl)\"; BAD=1; fi",
-              "done < <(printf '%s\\n' \"$SIM\" | sed -nE 's/^Inst (linux-[a-z0-9.+-]*[0-9]+\\.[0-9]+\\.[0-9]+-[0-9]+-([a-z][a-z0-9-]*)) .*/\\2 \\1/p')",
-              "if [ \"$BAD\" = 1 ]; then echo '##RESULT 2'; exit 2; fi",
-              "apt-get install \"${APT_OPTS[@]}\" \"${INSTALL[@]}\" || { echo '##FAIL apt install'; FAILED=1; }",
+              "kernel_guard \"$SIM\" || { echo '##RESULT 2'; exit 2; }",
+              # Erst nur laden (bis zu 3 Versuche: ein einzelner Ubuntu-Server kann zurückliegen), dann installieren.
+              "FETCHED=0",
+              "for TRY in 1 2 3; do",
+              "  RC=1; FETCHERR=''",
+              "  while IFS= read -r line; do",
+              "    case \"$line\" in",
+              "      '##DLRC '*) RC=${line#'##DLRC '}; continue;;",
+              "      'E: Failed to fetch '*' 404 '*) FETCHERR=404;;",
+              "      'E: Failed to fetch '*|'E: Unable to fetch '*) FETCHERR=${FETCHERR:-net};;",
+              "    esac",
+              "    printf '%s\\n' \"$line\"",
+              "  done < <(apt-get install --download-only \"${APT_OPTS[@]}\" \"${INSTALL[@]}\" 2>&1; echo \"##DLRC $?\")",
+              "  if [ \"$RC\" = 0 ]; then FETCHED=1; break; fi",
+              "  [ -n \"$FETCHERR\" ] || break",
+              f"  if [ \"$TRY\" -lt 3 ]; then echo \"##RETRY $((TRY + 1))/3 {APT_RETRY_WAIT}\"; sleep {APT_RETRY_WAIT}; fi",
+              "done",
+              "if [ \"$FETCHED\" = 1 ]; then",
+              "  echo 'Alle Pakete sind geladen, die Installation beginnt.'",
+              "  apt-get install \"${APT_OPTS[@]}\" \"${INSTALL[@]}\" || { echo '##FAIL apt install'; FAILED=1; }",
+              "elif [ -n \"$FETCHERR\" ] && echo '##SPLIT' && split_loadable; then",
+              "  HOLD=1",
+              "  echo \"##PARTIAL $FETCHERR ${#KEEP[@]} ${OPEN[*]}\"",
+              "  apt-get install --no-download \"${APT_OPTS[@]}\" \"${KEEP[@]}\" || { echo '##FAIL apt install'; FAILED=1; }",
+              "elif [ -n \"$FETCHERR\" ]; then echo \"##FETCHFAIL $FETCHERR\"; FAILED=1",
+              "else echo '##FAIL apt install'; FAILED=1",
+              "fi",
               ""]
     if purge:
         n += 1
         pg = " ".join(q(x) for x in purge)
         L += [f"echo '##STEP {n}/{total} Nicht mehr benötigte Pakete entfernen'",
               f"PURGE=({pg})",
-              "if [ \"$FAILED\" = 1 ]; then echo '##SKIP Aufräumen übersprungen, weil die Installation fehlgeschlagen ist'; else",
+              "if [ \"$FAILED\" = 1 ] || [ \"$HOLD\" = 1 ]; then echo '##SKIP Aufräumen übersprungen, weil nicht alle Pakete installiert wurden'; else",
               "  for p in \"${PURGE[@]}\"; do case \"$p\" in *\"$(uname -r)\"*) echo \"##ABORT Laufender Kernel: $p\"; echo '##RESULT 2'; exit 2;; esac; done",
               "  apt-get purge \"${APT_OPTS[@]}\" \"${PURGE[@]}\" || { echo '##FAIL apt purge'; FAILED=1; }",
               "fi", ""]
@@ -1679,6 +1753,136 @@ UPDATE_CHECKS = {"apt": check_apt, "snap": check_snap, "flatpak": check_flatpak,
                  "gext": check_gext, "firmware": check_firmware}
 
 
+# ---------------------------------------------------------------------------
+# Statistik installierter APT-Updates (letzte 7 Tage, letzte 6 Monate), rein aus lokalen Dateien
+#
+# Quelle: /var/log/apt/history.log* ('Upgrade:'-Zeilen). Dort steht nicht, ob ein Update ein Sicherheitsupdate war.
+# Belegt wird das so: (1) die Prüfung hat das Paket vorher in einer '-security'-Quelle gesehen, (2) ESM-Version,
+# (3) das Changelog des installierten Pakets nennt zwischen alter und neuer Version eine '-security'-Veröffentlichung.
+# Alles andere zählt nicht als Sicherheit, der Anteil ist deshalb eine Untergrenze. Die Ergebnisse werden gemerkt,
+# weil Changelogs nur die letzten Einträge enthalten.
+# ---------------------------------------------------------------------------
+APT_HISTORY_GLOB = "/var/log/apt/history.log*"
+DOC_DIR = "/usr/share/doc"
+UPGRADE_ITEM_RE = re.compile(r"([^\s:,()]+):(\S+) \(([^,()]+), ([^,()]+)\)")
+CHANGELOG_HEAD_RE = re.compile(r"^\S+ \(([^)]+)\) ([^;]+);", re.M)
+
+
+def _read_maybe_gz(path):
+    op = gzip.open if path.endswith(".gz") else open
+    with op(path, "rt", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def read_apt_upgrades(since):
+    """Liste (Datum, Paket, alt, neu) aller Upgrades ab 'since' (JJJJ-MM-TT) und das älteste Datum im Protokoll."""
+    rows, oldest = [], None
+    for path in glob.glob(APT_HISTORY_GLOB):
+        try:
+            text = _read_maybe_gz(path)
+        except Exception:
+            continue
+        for block in text.split("\n\n"):
+            d = re.search(r"^Start-Date: (\d{4}-\d\d-\d\d)", block, re.M)
+            if not d:
+                continue
+            day = d.group(1)
+            oldest = day if oldest is None else min(oldest, day)
+            u = re.search(r"^Upgrade: (.*)$", block, re.M)
+            if u and day >= since:
+                rows += [(day, m.group(1), m.group(3), m.group(4)) for m in UPGRADE_ITEM_RE.finditer(u.group(1))]
+    return rows, oldest
+
+
+def _changelog_heads(pkg, memo):
+    if pkg not in memo:
+        memo[pkg] = []
+        for fn in ("changelog.Debian.gz", "changelog.gz"):
+            try:
+                memo[pkg] = CHANGELOG_HEAD_RE.findall(_read_maybe_gz(os.path.join(DOC_DIR, pkg, fn)))
+                break
+            except Exception:
+                continue
+    return memo[pkg]
+
+
+def is_security_upgrade(pkg, old, new, memo):
+    """True/False, wenn belegbar; None, wenn das Changelog die Version nicht (mehr) kennt."""
+    if "esm" in new:
+        return True
+    heads = _changelog_heads(pkg, memo)
+    versions = [v for v, _ in heads]
+    if new not in versions:
+        return None
+    start = versions.index(new)
+    end = versions.index(old, start) if old in versions[start:] else start + 1
+    return any("-security" in dist for _, dist in heads[start:end])
+
+
+def update_stats(pending_security=(), today=None):
+    today = today or date.today()
+    months = []
+    y, m = today.year, today.month
+    for _ in range(6):
+        months.insert(0, f"{y:04d}-{m:02d}")
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    rows, oldest = read_apt_upgrades(months[0] + "-01")
+
+    cache_file = os.path.join(get_state_dir(), "update_security.json")
+    try:
+        with open(cache_file, encoding="utf-8") as f:
+            known = json.load(f)
+        if not isinstance(known, dict):
+            known = {}
+    except Exception:
+        known = {}
+    before = dict(known)
+    keys_pending = {f"{p['name'].split(':')[0]}|{p['old']}|{p['new']}" for p in pending_security}
+    known.update({k: 1 for k in keys_pending})
+
+    days = {(today - timedelta(days=i)).isoformat(): [0, 0] for i in range(6, -1, -1)}
+    per_month = {k: [0, 0] for k in months}
+    memo, used = {}, set(keys_pending)
+    for day, pkg, old, new in rows:
+        key = f"{pkg}|{old}|{new}"
+        used.add(key)
+        if key not in known:
+            sec = is_security_upgrade(pkg, old, new, memo)
+            if sec is not None:
+                known[key] = int(sec)
+        s = 1 if known.get(key) else 0
+        for bucket in (per_month.get(day[:7]), days.get(day)):
+            if bucket is not None:
+                bucket[0] += 1
+                bucket[1] += s
+    known = {k: v for k, v in known.items() if k in used}
+    if known != before:
+        try:
+            tmp = f"{cache_file}.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(known, f)
+            os.replace(tmp, cache_file)
+        except Exception as e:
+            sys.stderr.write(f"Warning: Statistik-Zwischenspeicher nicht geschrieben: {e}\n")
+
+    def month_days(key):
+        yy, mm = int(key[:4]), int(key[5:])
+        return today.day if key == months[-1] else calendar.monthrange(yy, mm)[1]
+    return {
+        "available": oldest is not None, "since": oldest,
+        "days": [{"date": k, "total": v[0], "security": v[1]} for k, v in days.items()],
+        "months": [{"month": k, "total": v[0], "security": v[1], "per_day": round(v[0] / month_days(k), 1)} for k, v in per_month.items()],
+        "week_total": sum(v[0] for v in days.values()), "week_security": sum(v[1] for v in days.values()),
+    }
+
+
+def safe_update_stats(apt_res):
+    try:
+        return update_stats((apt_res or {}).get("security_packages", []))
+    except Exception as e:
+        return {"available": False, "error": str(e)}
+
+
 def run_update_checks(cats):
     """Teilprüfung nur der Update-Bereiche (für den Klick im Menü). Bereiche laufen parallel."""
     cats = [c for c in dict.fromkeys(cats) if c in UPDATE_CHECKS] or list(UPDATE_CHECKS)
@@ -1694,6 +1898,8 @@ def run_update_checks(cats):
         out["reboot"] = f_reboot.result()
     if "snap" in out:
         out["blocked_snaps"] = [item["name"] for item in out["snap"].get("details", []) if item.get("running")]
+    if "apt" in out:
+        out["stats"] = safe_update_stats(out["apt"])
     out["checked"] = cats
     out["timestamp"] = datetime.now().isoformat()
     return out
@@ -1752,6 +1958,7 @@ def run_full_check():
             "gext": gext_res,
             "firmware": firmware_res,
             "reboot": reboot_res,
+            "stats": safe_update_stats(apt_res),
         },
         "security": {
             "ufw": ufw_res,
@@ -1798,6 +2005,9 @@ def main():
         elif cmd == "--kernel-text":
             cfg, _ = load_config()
             print(format_kernel(check_kernel(cfg)))
+            return
+        elif cmd == "--update-stats":
+            print(json.dumps(update_stats(), ensure_ascii=False, indent=2))
             return
         elif cmd == "--check-updates":
             print(json.dumps(run_update_checks(sys.argv[2:]), ensure_ascii=False))

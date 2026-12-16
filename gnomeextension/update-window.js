@@ -4,10 +4,11 @@
 // Das Fenster fragt das Backend nach dem Update-Plan (`--update-plan`, rein lesend, ohne Rechte), zeigt alle Quellen
 // mit Auswahlfeldern und den Kernel-Schutz.
 //
-// Schritt 2: Der Lauf. Die Auswahl geht an das Backend (`--update-script`), das sie gegen einen frischen Plan prüft
+// Der Lauf: Die Auswahl geht an das Backend (`--update-script`), das sie gegen einen frischen Plan prüft
 // (inkl. Kernel-Schutz auf dem exakten Installationsbefehl) und ein Skript zurückgibt. Nach einer Bestätigung
 // (mit sichtbarem Skript) führt `pkexec /bin/bash -c <Skript>` es aus: EINE Anmeldung, kein installierter Root-Code.
-// Der Fortschritt kommt aus der Ausgabe (##STEP, apt Status-Fd). Flatpak/Extensions/AppImages folgen in Schritt 3.
+// Der Fortschritt kommt aus der Ausgabe (##STEP, apt Status-Fd). Flatpak, GNOME-Extensions und
+// AppImages laufen danach als normaler Benutzer. Am Ende setzt das Fenster eine Markierungsdatei, damit die Extension neu prüft.
 //
 // Zum Testen:
 //   UM_WINDOW_PLAN=<plan.json>   Plan aus einer Datei statt vom Backend laden
@@ -15,6 +16,7 @@
 //   UM_WINDOW_RUNNER=<cmd>       Programm statt pkexec (nur Test, z. B. env)
 //   UM_WINDOW_AUTORUN=1          Auswahl ohne Rückfrage starten (nur Test)
 //   UM_WINDOW_SHOT=<bild.png>    nach dem Aufbau einen Screenshot schreiben und beenden (Selbsttest)
+//   UM_WINDOW_MARKER=<datei>    Markierungsdatei für Testläufe (mit UM_WINDOW_PLAN wird sonst keine gesetzt)
 //   UM_WINDOW_HEIGHT=<px>        Fensterhöhe für den Screenshot
 
 import Gtk from 'gi://Gtk?version=4.0';
@@ -24,6 +26,8 @@ import GLib from 'gi://GLib';
 import System from 'system';
 
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async', 'communicate_utf8_finish');
+
+import { touchMarker } from './startup.js';
 
 const SCRIPT_DIR = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
 const BACKEND = GLib.build_filenamev([SCRIPT_DIR, 'maintenance_backend.py']);
@@ -40,17 +44,13 @@ const AUTH_HINT = {
     none: 'Ohne Anmeldung.',
 };
 
-// Nur diese Gruppen führt das Fenster in Schritt 2 aus.
-const RUNNABLE = new Set(['apt', 'phased', 'kernel', 'snap', 'firmware', 'cleanup', 'flatpak', 'appimages']);
+// Diese Gruppen führt das Fenster aus.
+const RUNNABLE = new Set(['apt', 'phased', 'kernel', 'snap', 'firmware', 'cleanup', 'flatpak', 'gext', 'appimages']);
 // Ohne root, als normaler Benutzer ausgeführt (kein pkexec)
-const USER_PREFIXES = ['flatpak:', 'appimage:'];
+const USER_PREFIXES = ['flatpak:', 'gext:', 'gextrepair:', 'appimage:'];
 const FAKE_USER = GLib.getenv('UM_WINDOW_USERFAKE');  // nur Test: statt der echten Befehle 'echo'
 // Ergebnisse, nach denen sich der Stand geändert haben kann (dann wird neu geprüft)
-const RECHECK_AFTER = new Set(['Fertig', 'Nicht alles aktualisiert', 'Beendet, Ergebnis nicht gemeldet', 'Nicht vollständig durchgelaufen']);
-// Wird gesetzt, wenn ein Lauf stattgefunden hat: der Prozess endet dann mit Rückgabecode 10, damit die Extension
-// ihr Menü neu prüfen kann.
-let didUpdate = false;
-const EXIT_UPDATED = 10;
+const RECHECK_AFTER = new Set(['Fertig', 'Nicht alles aktualisiert', 'Beendet, Ergebnis nicht gemeldet', 'Nicht vollständig durchgelaufen', 'Pakete nicht geladen', 'Teilweise aktualisiert']);
 
 const isUserId = id => USER_PREFIXES.some(p => id.startsWith(p));
 
@@ -120,7 +120,7 @@ function buildWindow(app) {
     runBox.append(logScroll);
     stack.add_named(runBox, 'run');
 
-    // --- Fußzeile (Zusammenfassung, Start gesperrt bis Schritt 2) ---
+    // --- Fußzeile (Zusammenfassung, Start) ---
     const summary = new Gtk.Label({ label: '', xalign: 0, hexpand: true, wrap: true, css_classes: ['dim-label'] });
     const startBtn = new Gtk.Button({ label: 'Aktualisieren', css_classes: ['suggested-action', 'pill'], sensitive: false,
         tooltip_text: 'Prüft die Auswahl und fragt nach einer Bestätigung. Danach folgt EINE Anmeldung.' });
@@ -145,6 +145,7 @@ function buildWindow(app) {
     let busy = false;
     let running = false;
     let autoStarted = false;
+    let signalPending = false;   // Lauf beendet, Extension noch nicht benachrichtigt
     let lastPlan = null;   // frisch geprüfter Stand nach einem Lauf (wird beim Zurückgehen angezeigt)
 
     function logLine(text) {
@@ -189,12 +190,21 @@ function buildWindow(app) {
         else if (AUTORUN && SHOT) GLib.timeout_add(GLib.PRIORITY_DEFAULT, 600, () => { screenshot(); return GLib.SOURCE_REMOVE; });
     }
 
+    // Sagt der Extension über eine Markierungsdatei, dass sie ihr Menü neu prüfen soll (auch bei offenem Fenster;
+    // wirkt auch, wenn die Extension gerade wegen Bildschirmsperre aus ist).
+    function signalUpdated() {
+        if (!signalPending) return;
+        signalPending = false;
+        if (PLAN_FILE && !GLib.getenv('UM_WINDOW_MARKER')) return;  // Testlauf
+        try { touchMarker(GLib.getenv('UM_WINDOW_MARKER') ?? undefined); } catch (e) { console.error(`[update-window] Markierung: ${e.message}`); }
+    }
+
     // Nach einem Lauf, der etwas geändert haben kann: Stand aller Bereiche frisch prüfen (AppImages mit erzwungener
     // Neuabfrage), damit nach der Rückkehr nichts Bereits-Installiertes mehr als ausstehend erscheint.
     async function recheckAfterRun() {
-        didUpdate = true;
+        signalPending = true;
         lastPlan = null;
-        if (busy) return;
+        if (busy) { signalUpdated(); return; }
         busy = true;
         doneBtn.sensitive = false;
         spinner.spinning = true;
@@ -204,12 +214,13 @@ function buildWindow(app) {
             const plan = await loadPlan(true);
             lastPlan = plan;
             const t = plan.totals ?? {};
-            const open = ['apt', 'phased', 'kernel', 'snap', 'flatpak', 'firmware', 'appimages'].reduce((n, k) => n + (t[k] ?? 0), 0);
+            const open = ['apt', 'phased', 'kernel', 'snap', 'flatpak', 'firmware', 'gext', 'appimages'].reduce((n, k) => n + (t[k] ?? 0), 0);
             logLine(open === 0 ? '   ✔ Alle Bereiche sind auf dem neuesten Stand.' : `   ℹ Noch ausstehend: ${open} (siehe Übersicht).`);
         } catch (e) {
             lastPlan = null;
             logLine(`   ✘ Neuprüfung fehlgeschlagen: ${e.message}. „Zurück zur Übersicht“ prüft erneut.`);
         } finally {
+            signalUpdated();
             busy = false;
             doneBtn.sensitive = true;
             spinner.spinning = false;
@@ -218,7 +229,7 @@ function buildWindow(app) {
         }
     }
 
-    // --- Schritte ohne root: Flatpak und AppImages (AM) als normaler Benutzer ---
+    // --- Schritte ohne root: Flatpak, GNOME-Extensions und AppImages (AM) als normaler Benutzer ---
     function userSteps(ids) {
         const steps = [];
         // IDs: flatpak:<system|user>:<vollständige Referenz>; je Installation ein eigener Aufruf
@@ -234,12 +245,23 @@ function buildWindow(app) {
                 steps.push(step);
             }
         }
+        // GNOME-Extensions: dieselbe Shell-Schnittstelle wie 'gext update'. gext meldet aber auch bei 'Abbrechen' Erfolg und
+        // wartet nur kurz; der direkte Aufruf liefert das Ergebnis ('successful'/'cancelled'). Die Shell fragt je Extension.
+        for (const uuid of ids.filter(i => i.startsWith('gext:')).map(i => i.slice(5)).filter(u => /^[A-Za-z0-9][A-Za-z0-9._@+-]*$/.test(u))) {
+            steps.push({ title: `GNOME-Extension ${uuid} aktualisieren`, expect: /'successful'/,
+                hint: 'Bitte den Dialog von GNOME bestätigen („Installieren“).',
+                failText: 'nicht installiert (im GNOME-Dialog abgebrochen oder fehlgeschlagen)',
+                argv: ['gdbus', 'call', '--session', '--timeout', '300', '--dest', 'org.gnome.Shell', '--object-path', '/org/gnome/Shell',
+                    '--method', 'org.gnome.Shell.Extensions.InstallRemoteExtension', uuid] });
+        }
+        if (ids.includes('gextrepair:pipx'))
+            steps.push({ title: 'gext reparieren', argv: [GLib.find_program_in_path('pipx') ?? 'pipx', 'reinstall', 'gnome-extensions-cli'] });
         const am = GLib.find_program_in_path('am') ?? GLib.find_program_in_path('appman') ?? 'am';
         for (const id of ids.filter(i => i.startsWith('appimage:'))) {
             const name = id.slice(9);
             steps.push({ title: `AppImage ${name} aktualisieren`, argv: [am, '-y', '-u', name] });
         }
-        return FAKE_USER ? steps.map(s => ({ ...s, retryArgv: undefined, argv: ['/bin/sh', '-c', 'echo FAKE "$@"', 'x', ...s.argv] })) : steps;
+        return FAKE_USER ? steps.map(s => ({ ...s, retryArgv: undefined, expect: undefined, argv: ['/bin/sh', '-c', 'echo FAKE "$@"', 'x', ...s.argv] })) : steps;
     }
 
     let lastOutput = '';
@@ -274,6 +296,7 @@ function buildWindow(app) {
         for (let i = 0; i < steps.length; i++) {
             runTitle.label = esc(`Schritt ${i + 1} von ${steps.length}: ${steps[i].title}`);
             logLine(`— ${steps[i].title} —`);
+            if (steps[i].hint) { runSub.label = esc(steps[i].hint); logLine('   ' + steps[i].hint); }
             progress.pulse();
             const pulse = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => { progress.pulse(); return GLib.SOURCE_CONTINUE; });
             let rc = await runOne(steps[i].argv);
@@ -284,7 +307,9 @@ function buildWindow(app) {
             }
             GLib.source_remove(pulse);
             progress.fraction = (i + 1) / steps.length;
-            if (rc !== 0) { failed.push(steps[i].title); logLine(`   ✘ Rückgabecode ${rc}`); } else logLine('   ✔ fertig');
+            if (steps[i].hint) runSub.label = '';
+            if (rc === 0 && steps[i].expect && !steps[i].expect.test(lastOutput)) rc = -2;
+            if (rc !== 0) { failed.push(steps[i].title); logLine(`   ✘ ${steps[i].failText ?? `Rückgabecode ${rc}`}`); } else logLine('   ✔ fertig');
         }
         return failed;
     }
@@ -309,7 +334,7 @@ function buildWindow(app) {
         if (sm.snap) intro.push(`${sm.snap} Snap(s)`);
         if (sm.firmware) intro.push(`${sm.firmware} Firmware-Update(s)`);
         logLine('Start: ' + intro.join(', ') + '. Technische Ausgabe von apt folgt.');
-        let step = 0, steps = res.summary?.steps ?? 1, resultCode = null, failed = [];
+        let step = 0, steps = res.summary?.steps ?? 1, resultCode = null, failed = [], fetchFail = null, partial = null;
         let proc;
         try {
             proc = Gio.Subprocess.new([RUNNER, '/bin/bash', '-c', res.script], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE);
@@ -333,6 +358,19 @@ function buildWindow(app) {
                 // dpkg-Fortschrittszeilen ohne Aussage, nicht ins Protokoll
             } else if (line.startsWith('pmconffile:')) {
                 // Konfigurationsdatei-Meldung von dpkg, kein Fortschritt
+            } else if ((m = line.match(/^##RETRY (\d+)\/(\d+) (\d+)$/))) {
+                runSub.label = `Laden unvollständig, Versuch ${m[1]} von ${m[2]} in ${m[3]} Sekunden …`;
+                logLine(`— Laden unvollständig, noch nichts installiert. Versuch ${m[1]} von ${m[2]} in ${m[3]} Sekunden —`);
+            } else if (line === '##SPLIT') {
+                runSub.label = 'Prüfe, welche Pakete vollständig geladen sind …';
+                logLine('— Nicht alles ließ sich laden. Prüfe, was trotzdem installiert werden kann —');
+            } else if ((m = line.match(/^##PARTIAL (\w+) (\d+) (.*)$/))) {
+                partial = { why: m[1], count: parseInt(m[2], 10), open: m[3].split(' ') };
+                runSub.label = `Installiere die ${partial.count} vollständig geladenen Pakete …`;
+                logLine(`— ${partial.count} Pakete sind vollständig geladen und werden jetzt installiert. Offen bleiben ${partial.open.length}: ${partial.open.join(', ')} —`);
+            } else if ((m = line.match(/^##FETCHFAIL (\w+)$/))) {
+                fetchFail = m[1];
+                logLine('✖ Pakete konnten nicht vollständig geladen werden, es wurden keine Pakete installiert.');
             } else if ((m = line.match(/^##RESULT (\d+)$/))) {
                 resultCode = parseInt(m[1], 10);
             } else {
@@ -356,15 +394,28 @@ function buildWindow(app) {
                     try { p.wait_finish(wr); } catch (e) { /* ignorieren */ }
                     const code = p.get_if_exited() ? p.get_exit_status() : -1;
                     logLine(`[Prozessende: Rückgabecode ${code}, Ergebniszeile ${resultCode === null ? 'nicht gesehen' : 'gesehen (' + resultCode + ')'}]`);
+                    const finishGood = f => {
+                        const bad = f.length ? `Fehlgeschlagen: ${f.join(' · ')}. ` : '';
+                        if (partial) finishRun(false, 'Teilweise aktualisiert', `${bad}${partial.count} Pakete wurden installiert, ${partial.open.length} bleiben offen: `
+                            + partial.open.slice(0, 8).join(', ') + (partial.open.length > 8 ? ' …' : '') + '. '
+                            + (partial.why === '404' ? 'Ein Paket-Server kennt sie noch nicht. Bitte in ein paar Stunden erneut versuchen.' : 'Sie konnten nicht geladen werden. Bitte später erneut versuchen.'));
+                        else if (f.length) finishRun(false, 'Nicht alles aktualisiert', bad.trim());
+                        else finishRun(true, 'Fertig', 'Alles erfolgreich. „Zurück zur Übersicht“ zeigt den neuen Stand (ggf. ist ein Neustart nötig).');
+                    };
                     if (resultCode === 0 && userIds.length) {
-                        logLine('— Weiter ohne Administratorrechte: Flatpak/AppImages —');
-                        runUserSteps(userIds).then(f => finishRun(f.length === 0, f.length ? 'Nicht alles aktualisiert' : 'Fertig',
-                            f.length ? `Fehlgeschlagen: ${f.join(' · ')}.` : 'Alles erfolgreich. „Zurück zur Übersicht“ zeigt den neuen Stand (ggf. ist ein Neustart nötig).'));
+                        logLine('— Weiter ohne Administratorrechte —');
+                        runUserSteps(userIds).then(finishGood);
                     }
-                    else if (resultCode === 0) finishRun(true, 'Fertig', 'Alles erfolgreich. „Zurück zur Übersicht“ zeigt den neuen Stand (ggf. ist ein Neustart nötig).');
+                    else if (resultCode === 0) finishGood([]);
                     else if (resultCode === null && (code === 126 || code === 127)) finishRun(false, 'Abgebrochen', 'Die Anmeldung wurde abgebrochen oder abgelehnt. Es wurde nichts geändert.');
                     else if (resultCode === null && code === 0) finishRun(true, 'Beendet, Ergebnis nicht gemeldet', 'Der Prozess endete ohne Fehler (Rückgabecode 0), hat aber keine Abschlusszeile geschickt. „Zurück zur Übersicht“ zeigt den tatsächlichen Stand.');
                     else if (resultCode === 2) finishRun(false, 'Nichts installiert (Schutz)', failed.length ? failed.join(' · ') : 'Der Kernel-Schutz hat vor der Installation abgebrochen. Es wurde nichts geändert.');
+                    else if (fetchFail) finishRun(false, 'Pakete nicht geladen',
+                        'Es wurden keine Pakete installiert. ' + (fetchFail === '404'
+                            ? 'Ein Paket-Server kennt einige Pakete noch nicht (Fehler 404), vermutlich ist er noch nicht auf dem neuesten Stand. Bitte in ein paar Stunden erneut versuchen.'
+                            : 'Die Paket-Server waren nicht vollständig erreichbar. Bitte die Internetverbindung prüfen und erneut versuchen.')
+                        + (failed.length ? ` Außerdem fehlgeschlagen: ${failed.join(' · ')}.` : '')
+                        + (userIds.length ? ' Flatpak, AppImages und Extensions wurden nicht gestartet.' : ''));
                     else finishRun(false, 'Nicht vollständig durchgelaufen', (failed.length ? failed.join(' · ') + ' ' : '') + `Rückgabecode ${resultCode ?? code}. Das Protokoll unten zeigt die Meldung von apt; geändert wurde nur, was dort als installiert steht.`);
                 });
                 return;
@@ -385,6 +436,9 @@ function buildWindow(app) {
         const userLines = [];
         const nFp = userIds.filter(i => i.startsWith('flatpak:')).length, nAi = userIds.filter(i => i.startsWith('appimage:')).length;
         if (nFp) userLines.push(`• ${nFp} Flatpak${nFp === 1 ? '' : 's'} aktualisieren (in der Regel ohne Anmeldung; in Remote-Sitzungen fragt das Fenster bei der System-Installation einmal)`);
+        const nGx = userIds.filter(i => i.startsWith('gext:')).length;
+        if (nGx) userLines.push(`• ${nGx} GNOME-Extension${nGx === 1 ? '' : 's'} aktualisieren (GNOME fragt je Extension einmal nach)`);
+        if (userIds.includes('gextrepair:pipx')) userLines.push('• gext reparieren (pipx reinstall, ohne Anmeldung)');
         if (nAi) userLines.push(`• ${nAi} AppImage${nAi === 1 ? '' : 's'} per AM aktualisieren (ohne Anmeldung)`);
         if (rootIds.length === 0) {
             await runUserOnly(userIds, userLines.join('\n') + '\n   (' + selectedNames.slice(0, 8).join(', ') + (selectedNames.length > 8 ? ' …' : '') + ')');
@@ -445,7 +499,7 @@ function buildWindow(app) {
         });
     }
     startBtn.connect('clicked', () => startRun().catch(e => console.error(e)));
-    win.connect('close-request', () => running);
+    win.connect('close-request', () => { if (!running) signalUpdated(); return running; });
 
     function updateSummary() {
         const perGroup = new Map();
@@ -638,5 +692,4 @@ app.connect('activate', () => {
     if (existing) existing.present();
     else buildWindow(app);
 });
-const appStatus = app.run([System.programInvocationName]);
-System.exit(didUpdate && appStatus === 0 ? EXIT_UPDATED : appStatus);
+System.exit(app.run([System.programInvocationName]));
