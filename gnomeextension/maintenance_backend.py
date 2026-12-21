@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Maintenance and Security Backend for Ubuntu GNOME Extension
-Provides passive, non-blocking system health checks (APT, Snap, Flatpak, AppImages via AM, GNOME-Extensions via gext, Log-Auffälligkeiten, UFW, Ports, RKHunter, Lynis).
+Provides passive, non-blocking system health checks (APT, Snap, Flatpak, AppImages via AM, GNOME-Extensions via gext, Workarounds, Log-Auffälligkeiten, UFW, Ports, RKHunter, Lynis).
 Outputs clean JSON for extension.js.
 """
 
@@ -834,6 +834,140 @@ def check_reboot():
         return {"required": True, "packages": pkgs}
     return {"required": False, "packages": []}
 
+BATTERY_SOH_WARN = 90   # unter diesem Anteil der Nennkapazität gilt der Akku als gealtert (wie im früheren Wartungsskript)
+
+
+def _read_int(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _read_str(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+RELEASE_INTERVAL = 24 * 3600   # Netzabfrage höchstens einmal am Tag
+RELEASE_RETRY = 3600           # nach einem Fehler frühestens nach einer Stunde
+
+
+def check_release(force=False):
+    """Neues Ubuntu-Release laut do-release-upgrade -c (Einstellung in /etc/update-manager/release-upgrades).
+    Fragt changelogs.ubuntu.com ab, deshalb mit Zwischenspeicher. Rückgabe: {state: none|available|unknown, ...}."""
+    path = os.path.join(get_state_dir(), "release_check.json")
+    now = time.time()
+    try:
+        with open(path, encoding="utf-8") as f:
+            cached = json.load(f)
+        age = now - cached.get("checked", 0)
+        if not force and age < (RELEASE_RETRY if cached.get("state") == "unknown" else RELEASE_INTERVAL):
+            return cached
+    except (OSError, ValueError):
+        pass
+    res = {"state": "unknown", "release": "", "checked": now,
+           "checked_at": datetime.now().isoformat(timespec="seconds")}
+    if not shutil.which("do-release-upgrade"):
+        res["error"] = "do-release-upgrade fehlt (Paket ubuntu-release-upgrader-core)"
+    else:
+        try:
+            r = subprocess.run(["do-release-upgrade", "-c"], capture_output=True, text=True, timeout=90,
+                               env={**os.environ, "LC_ALL": "C"})
+            m = re.search(r"New release '([^']{1,40})' available", r.stdout)
+            if m:
+                res.update(state="available", release=m.group(1))
+            elif r.returncode == 1 and "No new release" in (r.stdout + r.stderr):
+                res["state"] = "none"
+            elif r.returncode == 1 and not (r.stdout + r.stderr).strip():
+                res["state"] = "none"
+            else:
+                res["error"] = ((r.stderr or r.stdout).strip().splitlines() or ["keine Ausgabe"])[-1][:200]
+        except subprocess.TimeoutExpired:
+            res["error"] = "Zeitüberschreitung bei der Abfrage"
+        except OSError as e:
+            res["error"] = str(e)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(res, f)
+    except OSError:
+        pass
+    return res
+
+
+def check_battery():
+    """Akkuzustand aus /sys/class/power_supply (rein lesend): Kapazität gegenüber Nennwert, Zyklen, Ladegrenzen."""
+    bats = []
+    for d in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        if _read_str(os.path.join(d, "type")) not in ("", "Battery"):
+            continue
+        # Energie (µWh) oder ersatzweise Ladung (µAh)
+        full = _read_int(os.path.join(d, "energy_full"))
+        design = _read_int(os.path.join(d, "energy_full_design"))
+        unit = "Wh"
+        if not full or not design:
+            full, design, unit = _read_int(os.path.join(d, "charge_full")), _read_int(os.path.join(d, "charge_full_design")), "Ah"
+        soh = round(full * 100.0 / design, 1) if full and design else None
+        bats.append({
+            "name": os.path.basename(d),
+            "status": _read_str(os.path.join(d, "status")),
+            "capacity": _read_int(os.path.join(d, "capacity")),
+            "soh": soh,
+            "full": round(full / 1e6, 2) if full else None,
+            "design": round(design / 1e6, 2) if design else None,
+            "unit": unit,
+            "cycles": _read_int(os.path.join(d, "cycle_count")),
+            "manufacturer": _read_str(os.path.join(d, "manufacturer")),
+            "model": _read_str(os.path.join(d, "model_name")),
+            "start_threshold": _read_int(os.path.join(d, "charge_control_start_threshold")),
+            "end_threshold": _read_int(os.path.join(d, "charge_control_end_threshold")),
+        })
+    worst = min((b["soh"] for b in bats if b["soh"] is not None), default=None)
+    state = "none" if not bats else ("unknown" if worst is None else ("ok" if worst >= BATTERY_SOH_WARN else "warning"))
+    return {"available": bool(bats), "state": state, "soh": worst, "warn_below": BATTERY_SOH_WARN, "batteries": bats}
+
+
+def check_clevis():
+    """Hinweis-Heuristik wie im früheren Wartungsskript: Clevis installiert, Secure Boot an, LUKS-Laufwerk vorhanden.
+    Ob ein TPM-Binding wirklich besteht, lässt sich ohne root nicht lesen (steht im LUKS-Kopf)."""
+    if not shutil.which("clevis"):
+        return {"warn": False}
+    try:
+        sb = subprocess.run(["mokutil", "--sb-state"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        sb = ""
+    if "enabled" not in sb.lower():
+        return {"warn": False}
+    try:
+        out = subprocess.run(["lsblk", "-r", "-p", "-n", "-o", "NAME,FSTYPE"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    devs = [l.split()[0] for l in out.splitlines() if len(l.split()) == 2 and l.split()[1] == "crypto_LUKS"]
+    return {"warn": bool(devs), "devices": devs}
+
+
+def clevis_note(devs):
+    dev = "<LUKS-Laufwerk>" if len(devs) != 1 else devs[0]
+    where = f" (LUKS-Laufwerke: {', '.join(devs)})" if len(devs) > 1 else ""
+    return ("Firmware-Update bei Secure Boot und Clevis (TPM2): Falls das Laufwerk per Clevis/TPM2 entsperrt wird, "
+            "ändern sich voraussichtlich die TPM-Messwerte und das automatische Entsperren klappt beim nächsten Start nicht. "
+            "Das normale LUKS-Passwort bereithalten. Danach das Binding erneuern: "
+            f"sudo clevis luks list -d {dev}, dann sudo clevis luks regen -d {dev} -s <Slot>{where}.")
+
+
+def rc_packages():
+    """Pakete, von denen nur Konfigurationsreste übrig sind (dpkg-Status 'rc')."""
+    try:
+        out = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Package}\n"], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [l.split()[1] for l in out.splitlines() if l.startswith("rc ") and len(l.split()) == 2]
+
+
 def check_ufw():
     try:
         res = subprocess.run(
@@ -1457,6 +1591,12 @@ def build_update_plan(cfg, force_appimages=False, sim_override=None):
                             "selected": not (info["is_kernel"] or nvid or is_run), "selectable": not is_run,
                             "badge": "geschützt" if is_run else ("prüfen" if (info["is_kernel"] or nvid) else None),
                             "badge_kind": "warn" if (info["is_kernel"] or nvid) and not is_run else None})
+    rc_list = sim_override.get("rc", []) if sim_override else rc_packages()
+    for n in rc_list:
+        if n in clean_names or not PKG_NAME_RE.match(n.split(":")[0]):
+            continue
+        clean_items.append({"id": f"clean:{n}", "name": n, "subtitle": "Konfigurationsrest eines entfernten Pakets (rc)",
+                            "selected": True, "selectable": True, "badge": None, "badge_kind": None})
     groups.append({"id": "cleanup", "title": "Aufräumen (nicht mehr benötigte Pakete)", "auth": "root", "items": clean_items,
                    "empty": "Nichts aufzuräumen."})
 
@@ -1743,14 +1883,30 @@ def build_update_script(plan, selected_ids, cfg, sim=None):
             L.append(f"fwupdmgr update --assume-yes --no-reboot-check {q(d)} || {{ echo '##FAIL fwupdmgr {d[:8]}'; FAILED=1; }}")
         L.append("")
     L += ["echo \"##RESULT $FAILED\"", "exit $FAILED"]
-    return {"ok": True, "problems": [], "extra": extra,
+    notes = []
+    if fw:
+        cl = check_clevis()
+        if cl.get("warn"):
+            notes.append(clevis_note(cl.get("devices", [])))
+    return {"ok": True, "problems": [], "extra": extra, "notes": notes,
             "summary": {"install": len(install), "total": len(set(sim_install_names) | set(install)), "purge": len(purge), "snap": len(snaps), "firmware": len(fw), "steps": total},
             "script": "\n".join(L) + "\n"}
 
 
 
+try:
+    # Workaround-Wächter (eigenes Modul neben diesem Skript)
+    from workarounds import check_workarounds, format_workarounds
+except ImportError as _e:
+    def check_workarounds(force=None):
+        return {"available": False, "count": 0, "error": f"Modul workarounds.py fehlt: {_e}"}
+
+    def format_workarounds(res):
+        return res.get("error", "")
+
+
 UPDATE_CHECKS = {"apt": check_apt, "snap": check_snap, "flatpak": check_flatpak, "appimages": check_appimages,
-                 "gext": check_gext, "firmware": check_firmware}
+                 "gext": check_gext, "firmware": check_firmware, "workarounds": check_workarounds}
 
 
 # ---------------------------------------------------------------------------
@@ -1915,6 +2071,9 @@ def run_full_check():
     gext_res = check_gext()
     firmware_res = check_firmware()
     reboot_res = check_reboot()
+    workarounds_res = check_workarounds()
+    battery_res = check_battery()
+    release_res = check_release()
 
     ufw_res = check_ufw()
     ports_res = check_ports(cfg)
@@ -1958,6 +2117,7 @@ def run_full_check():
             "gext": gext_res,
             "firmware": firmware_res,
             "reboot": reboot_res,
+            "workarounds": workarounds_res,
             "stats": safe_update_stats(apt_res),
         },
         "security": {
@@ -1968,7 +2128,9 @@ def run_full_check():
             "logs": logs_res,
             "kernel": kernel_res,
         },
-        "blocked_snaps": blocked_snaps
+        "blocked_snaps": blocked_snaps,
+        "battery": battery_res,
+        "release": release_res,
     }
     return data
 
@@ -2005,6 +2167,15 @@ def main():
         elif cmd == "--kernel-text":
             cfg, _ = load_config()
             print(format_kernel(check_kernel(cfg)))
+            return
+        elif cmd in ("--workarounds", "--workarounds-text"):
+            res = check_workarounds(force=("--force" in sys.argv))
+            print(format_workarounds(res) if cmd == "--workarounds-text" else json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        elif cmd == "--release":
+            print(json.dumps(check_release(force="--force" in sys.argv), indent=2, ensure_ascii=False))
+        elif cmd == "--battery":
+            print(json.dumps(check_battery(), ensure_ascii=False, indent=2))
             return
         elif cmd == "--update-stats":
             print(json.dumps(update_stats(), ensure_ascii=False, indent=2))

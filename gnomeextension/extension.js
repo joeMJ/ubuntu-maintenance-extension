@@ -372,6 +372,8 @@ export default class UbuntuMaintenanceExtension extends Extension {
             launcher.setenv('UM_APPIMAGE_INTERVAL_HOURS', String(aiHours), true);
             // Ein ausdrücklicher Klick fragt die AppImages neu ab (ersetzt den früheren Eintrag 'AppImages jetzt prüfen')
             launcher.setenv('UM_APPIMAGE_FORCE', todo.includes('appimages') && forceAppimages ? '1' : '0', true);
+            // ebenso die Netzabfragen der Workarounds (sonst höchstens alle 24 h)
+            launcher.setenv('UM_WORKAROUNDS_FORCE', todo.includes('workarounds') && forceAppimages ? '1' : '0', true);
             const proc = launcher.spawnv(['/usr/bin/python3', this._backendScript, '--check-updates', ...todo]);
             proc.communicate_utf8_async(null, null, (source, res) => {
                 todo.forEach(c => this._checkingCats.delete(c));
@@ -808,6 +810,64 @@ export default class UbuntuMaintenanceExtension extends Extension {
             }
             sidecar.add_child(listContainer);
 
+        } else if (type === 'release') {
+            const rel = data.release || {};
+            this._addSidecarHeader(sidecar, 'software-update-available-symbolic', 'Neues Ubuntu-Release',
+                `${rel.release || '?'} wird angeboten`, textColor, dimmedColor);
+            const wa = (data.updates || {}).workarounds || {};
+            const waiting = (wa.entries || []).length;
+            const lines = [
+                'Laut „do-release-upgrade -c“ steht ein Upgrade bereit',
+                '(Einstellung in /etc/update-manager/release-upgrades).',
+                'Die Extension startet kein Release-Upgrade. Vorher sichern,',
+                'dann von Hand: sudo do-release-upgrade',
+                'Abfrage höchstens einmal am Tag.',
+            ];
+            if (waiting) lines.push(`Achtung: ${waiting} Workaround(s) eingetragen,`, 'vor dem Upgrade die Zeile „Workarounds“ prüfen.');
+            for (const t of lines) {
+                const l = new St.Label({ text: t, style: `color: ${t.startsWith('Achtung') || t.startsWith('vor dem') ? statusOrange : dimmedColor}; font-size: 11px; margin-top: 2px;` });
+                l.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+                sidecar.add_child(l);
+            }
+
+        } else if (type === 'battery') {
+            const bat = data.battery || {};
+            const fmt = v => (v == null ? '?' : String(v).replace('.', ','));
+            this._addSidecarHeader(sidecar, 'battery-good-symbolic', 'Akkuzustand',
+                bat.soh == null ? 'Kapazität unbekannt' : `${fmt(bat.soh)} % der Nennkapazität`, textColor, dimmedColor);
+            const box = new St.BoxLayout({ vertical: true, style: 'margin-top: 8px;' });
+            const row = (k, v, color = textColor) => {
+                const r = new St.BoxLayout({ vertical: false, style: 'margin-bottom: 2px;' });
+                r.add_child(new St.Label({ text: k, style: `color: ${dimmedColor}; font-size: 11px; width: 150px;` }));
+                r.add_child(new St.Label({ text: v, style: `color: ${color}; font-size: 11px; font-weight: 600; font-feature-settings: "tnum";` }));
+                box.add_child(r);
+            };
+            for (const b of bat.batteries || []) {
+                if ((bat.batteries || []).length > 1)
+                    box.add_child(new St.Label({ text: b.name, style: `color: ${textColor}; font-size: 11px; font-weight: 700; margin-top: 6px;` }));
+                const warn = b.soh != null && b.soh < (bat.warn_below || 90);
+                row('Kapazität', b.soh == null ? 'unbekannt' : `${fmt(b.soh)} %  (${fmt(b.full)} von ${fmt(b.design)} ${b.unit})`,
+                    b.soh == null ? dimmedColor : (warn ? statusOrange : statusGreen));
+                if (b.cycles != null) row('Ladezyklen', String(b.cycles));
+                const st = { Charging: 'lädt', Discharging: 'entlädt', Full: 'voll', 'Not charging': 'lädt nicht' }[b.status] || b.status || '?';
+                if (b.capacity != null) row('Ladestand', `${b.capacity} % (${st})`);
+                if (b.end_threshold != null)
+                    row('Ladegrenzen', `${b.start_threshold != null ? b.start_threshold + ' % bis ' : 'bis '}${b.end_threshold} %`);
+                if (b.manufacturer || b.model) row('Hersteller/Modell', `${b.manufacturer} ${b.model}`.trim());
+            }
+            const note = new St.Label({
+                text: `Kapazität = heute speicherbare Energie gegenüber dem Neuzustand.\n` +
+                    `Unter ${bat.warn_below || 90} % gilt der Akku hier als gealtert (orange); das ist ein Hinweis, kein Defekt.\n` +
+                    'Ladegrenzen schonen den Akku, wenn das Gerät meist am Netz hängt.',
+                style: `color: ${dimmedColor}; font-size: 10px; margin-top: 8px;`,
+            });
+            note.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+            box.add_child(note);
+            sidecar.add_child(box);
+
+        } else if (type === 'workarounds') {
+            this._populateWorkaroundsSidecar(sidecar, up.workarounds || {}, isDark, textColor, dimmedColor);
+
         } else if (type === 'stats') {
             this._populateStatsSidecar(sidecar, up.stats || {}, isDark, textColor, dimmedColor);
 
@@ -959,6 +1019,71 @@ export default class UbuntuMaintenanceExtension extends Extension {
         }
     }
 
+    // Workarounds: je Eintrag Behelf, worauf gewartet wird, Ergebnis jeder Prüfung und was nach der Lösung zu tun ist
+    _populateWorkaroundsSidecar(sidecar, wa, isDark, textColor, dimmedColor) {
+        const col = {
+            alert: isDark ? '#f66151' : '#c01c28',
+            warn: isDark ? '#ff7800' : '#e66100',
+            hint: isDark ? '#78aeed' : '#1c71d8',
+            error: dimmedColor,
+            ok: dimmedColor,
+        };
+        const word = { alert: '{Problem aktiv}', warn: '{Warnung}', hint: '{Lösung prüfen}', error: '{nicht prüfbar}', ok: '{wartet}' };
+        const mark = { alert: '!', warn: '!', hint: '?', error: '×', ok: '·' };
+        const entries = wa.entries || [];
+        this._addSidecarHeader(sidecar, 'applications-engineering-symbolic', 'Workarounds',
+            `${entries.length} eingetragen, Prüfung auf Lösung und Symptom`, textColor, dimmedColor);
+        // Automatischer Umbruch lässt die Höhe des Sidecars falsch berechnen (Text läuft über den Rand);
+        // deshalb wortweise selbst umbrechen (Zeichenzahl passend zur Schriftgröße) wie bei der Statistik.
+        const wrap = (text, style, maxChars = 76) => {
+            const lines = [];
+            for (const para of String(text).split('\n')) {
+                let cur = '';
+                for (let word of para.split(/\s+/).filter(Boolean)) {
+                    while (word.length > maxChars) {
+                        if (cur) { lines.push(cur); cur = ''; }
+                        lines.push(word.slice(0, maxChars));
+                        word = word.slice(maxChars);
+                    }
+                    if (cur && cur.length + 1 + word.length > maxChars) { lines.push(cur); cur = word; }
+                    else cur = cur ? `${cur} ${word}` : word;
+                }
+                lines.push(cur);
+            }
+            const l = new St.Label({ text: lines.join('\n'), style });
+            l.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+            return l;
+        };
+        const box = new St.BoxLayout({ vertical: true, style: 'margin-top: 8px;' });
+        if (wa.error)
+            box.add_child(wrap(wa.error, `color: ${col.warn}; font-size: 11px; margin-bottom: 6px;`));
+        entries.forEach((e, idx) => {
+            const head = new St.BoxLayout({ vertical: false, style: `margin-top: ${idx ? 12 : 2}px;` });
+            const t = wrap(e.title || e.id, `color: ${textColor}; font-size: 11px; font-weight: 700;`, 52);
+            t.x_expand = true;
+            head.add_child(t);
+            head.add_child(new St.Label({ text: word[e.state] || '', style: `color: ${col[e.state]}; font-size: 11px; font-weight: 700; margin-left: 8px;` }));
+            box.add_child(head);
+            if (e.workaround)
+                box.add_child(wrap(`Behelf: ${e.workaround}`, `color: ${dimmedColor}; font-size: 10px; margin-top: 2px;`, 84));
+            if (e.waiting_for)
+                box.add_child(wrap(`Wartet auf: ${e.waiting_for}`, `color: ${dimmedColor}; font-size: 10px; margin-top: 2px;`, 84));
+            (e.checks || []).forEach(c => {
+                box.add_child(wrap(`${mark[c.state] || '·'} ${c.label}: ${c.text}`,
+                    `color: ${c.state === 'ok' ? textColor : col[c.state]}; font-size: 11px; margin-top: 3px; margin-left: 4px;`, 68));
+                (c.detail || []).slice(0, 5).forEach(d =>
+                    box.add_child(wrap(d, `color: ${dimmedColor}; font-size: 10px; margin-left: 14px;`, 80)));
+            });
+            if (e.when_fixed && e.state !== 'ok')
+                box.add_child(wrap(`Danach: ${e.when_fixed}`, `color: ${dimmedColor}; font-size: 10px; margin-top: 3px;`, 84));
+        });
+        box.add_child(wrap('Einträge pro Rechner in ~/.config/ubuntu-maintenance-indicator/workarounds.json. ' +
+            'Netzabfragen höchstens einmal am Tag, Klick auf die Zeile prüft sofort. ' +
+            '„Lösung prüfen“ ist ein Hinweis, kein Beweis: erst nach eigenem Test den Behelf entfernen.',
+        `color: ${dimmedColor}; font-size: 10px; margin-top: 10px;`, 84));
+        sidecar.add_child(box);
+    }
+
     // Balken: Sicherheitsanteil (blau) und übrige Updates (grau), je Block auf den größten Wert skaliert
     _populateStatsSidecar(sidecar, stats, isDark, textColor, dimmedColor) {
         const secColor = isDark ? '#78aeed' : '#1c71d8';
@@ -1062,6 +1187,7 @@ export default class UbuntuMaintenanceExtension extends Extension {
         const statusGreen = isDark ? '#33d17a' : '#26a269';
         const statusOrange = isDark ? '#ff7800' : '#e66100';
         const statusRed = isDark ? '#f66151' : '#c01c28';
+        const statusBlue = isDark ? '#78aeed' : '#1c71d8';
         const dimmedColor = isDark ? '#9a9996' : '#77767b';
 
         const styleTitle = `color: ${textColor}; font-weight: 800; font-size: 13px;`;
@@ -1076,6 +1202,7 @@ export default class UbuntuMaintenanceExtension extends Extension {
         const appimages = up.appimages || {};
         const gext = up.gext || {};
         const fw = up.firmware || {};
+        const wa = up.workarounds || {};
         const reboot = up.reboot || {};
         const ufw = sec.ufw || {};
         const ports = sec.ports || {};
@@ -1210,6 +1337,47 @@ export default class UbuntuMaintenanceExtension extends Extension {
             return Clutter.EVENT_PROPAGATE;
         });
         card1Box.add_child(rebootRow);
+
+        // Zeile 4: Akkuzustand (nur mit Akku), Details im Sidecar
+        const bat = data.battery || {};
+        if (bat.available) {
+            const batWarn = bat.state === 'warning';
+            const batCol = bat.soh == null ? dimmedColor : (batWarn ? statusOrange : statusGreen);
+            const b0 = (bat.batteries || [])[0] || {};
+            const batRow = new St.BoxLayout({
+                vertical: false, y_align: Clutter.ActorAlign.CENTER, reactive: true, can_focus: true, track_hover: true,
+                style_class: 'maint-interactive-row', style: 'margin-left: 18px; margin-top: 2px;',
+            });
+            batRow.add_child(new St.Icon({ icon_name: batWarn ? 'battery-caution-symbolic' : 'battery-good-symbolic', icon_size: 12,
+                style: `margin-right: 5px; color: ${batCol};` }));
+            batRow.add_child(new St.Label({ text: 'Akku: ', style: `color: ${dimmedColor}; font-size: 11px;` }));
+            batRow.add_child(new St.Label({
+                text: bat.soh == null ? '{unbekannt}' : `{${Math.round(bat.soh)} % Kapazität}`,
+                style: `font-size: 11px; font-weight: bold; color: ${batCol}; font-feature-settings: "tnum";`,
+            }));
+            if (b0.cycles != null)
+                batRow.add_child(new St.Label({ text: `  ${b0.cycles} Ladezyklen`, style: `color: ${dimmedColor}; font-size: 11px; font-feature-settings: "tnum";` }));
+            batRow.connect('enter-event', () => { this._showHoverSidecar('battery', batRow, isDark); return Clutter.EVENT_PROPAGATE; });
+            batRow.connect('leave-event', () => { this._hideHoverSidecar(); return Clutter.EVENT_PROPAGATE; });
+            card1Box.add_child(batRow);
+        }
+
+        // Zeile 5: neues Ubuntu-Release (nur wenn do-release-upgrade eines anbietet)
+        const rel = data.release || {};
+        if (rel.state === 'available') {
+            const relRow = new St.BoxLayout({
+                vertical: false, y_align: Clutter.ActorAlign.CENTER, reactive: true, can_focus: true, track_hover: true,
+                style_class: 'maint-interactive-row', style: 'margin-left: 18px; margin-top: 2px;',
+            });
+            relRow.add_child(new St.Icon({ icon_name: 'software-update-available-symbolic', icon_size: 12,
+                style: `margin-right: 5px; color: ${statusBlue};` }));
+            relRow.add_child(new St.Label({ text: 'Ubuntu: ', style: `color: ${dimmedColor}; font-size: 11px;` }));
+            relRow.add_child(new St.Label({ text: `{${rel.release} verfügbar}`,
+                style: `font-size: 11px; font-weight: bold; color: ${statusBlue};` }));
+            relRow.connect('enter-event', () => { this._showHoverSidecar('release', relRow, isDark); return Clutter.EVENT_PROPAGATE; });
+            relRow.connect('leave-event', () => { this._hideHoverSidecar(); return Clutter.EVENT_PROPAGATE; });
+            card1Box.add_child(relRow);
+        }
 
         card1Item.add_child(card1Box);
         menu.addMenuItem(card1Item);
@@ -1353,7 +1521,8 @@ export default class UbuntuMaintenanceExtension extends Extension {
         const upHeaderRow = new St.BoxLayout({ vertical: false, y_align: Clutter.ActorAlign.CENTER, style: 'margin-bottom: 6px;',
             reactive: true, can_focus: true, track_hover: true, style_class: 'maint-interactive-row' });
         // Klick auf die Überschrift prüft alle angezeigten Update-Bereiche
-        const allCats = ['apt', 'snap', 'flatpak', ...(appimages.available ? ['appimages'] : []), ...(gext.available ? ['gext'] : []), 'firmware'];
+        const allCats = ['apt', 'snap', 'flatpak', ...(appimages.available ? ['appimages'] : []), ...(gext.available ? ['gext'] : []), 'firmware',
+            ...(wa.available ? ['workarounds'] : [])];
         this._connectRowClick(upHeaderRow, () => this._checkUpdateCategories(allCats));
         const upIcon = new St.Icon({
             icon_name: 'software-update-available-symbolic',
@@ -1498,6 +1667,29 @@ export default class UbuntuMaintenanceExtension extends Extension {
         );
         card3Box.add_child(fwRow);
 
+        // Zeile 4b: Workarounds (nur sichtbar, wenn ~/.config/ubuntu-maintenance-indicator/workarounds.json existiert)
+        if (wa.available) {
+            const statusBlue = isDark ? '#78aeed' : '#1c71d8';
+            const waN = (wa.entries || []).length;
+            let waText = `{${waN} ${waN === 1 ? 'wartet' : 'warten'}}`;
+            let waCol = dimmedColor;
+            if (wa.error && waN === 0) { waText = '{Datei fehlerhaft}'; waCol = statusOrange; }
+            else if (wa.alerts > 0) { waText = `{${wa.alerts} Problem aktiv}`; waCol = statusRed; }
+            else if (wa.warnings > 0) { waText = `{${wa.warnings} Warnung}`; waCol = statusOrange; }
+            else if (wa.hints > 0) { waText = `{${wa.hints} Lösung prüfen}`; waCol = statusBlue; }
+            card3Box.add_child(this._createInteractiveRow(
+                this._rowIcon('workarounds', 'applications-engineering-symbolic'),
+                'Workarounds',
+                waText,
+                waCol,
+                textColor,
+                'workarounds',
+                isDark,
+                '',
+                () => this._checkUpdateCategories(['workarounds'])
+            ));
+        }
+
         // Zeile 5: Statistik der installierten APT-Updates (Details im Sidecar)
         const stats = up.stats || {};
         if (stats.available) {
@@ -1539,20 +1731,6 @@ export default class UbuntuMaintenanceExtension extends Extension {
         );
         updateItem.connect('activate', () => this._openUpdateWindow());
         menu.addMenuItem(updateItem);
-
-        const maintItem = new PopupMenu.PopupImageMenuItem(
-            'Legacy-Wartungsscript starten',
-            'utilities-terminal-symbolic'
-        );
-        maintItem.connect('activate', () => this._runMaintenanceScript());
-        menu.addMenuItem(maintItem);
-
-        const logsItem = new PopupMenu.PopupImageMenuItem(
-            'Wartungsprotokolle anzeigen',
-            'folder-symbolic'
-        );
-        logsItem.connect('activate', () => this._openLogsFolder());
-        menu.addMenuItem(logsItem);
 
         const refreshItem = new PopupMenu.PopupImageMenuItem(
             'Alles neu prüfen',
@@ -1639,46 +1817,6 @@ export default class UbuntuMaintenanceExtension extends Extension {
         }
 
         return row;
-    }
-
-    _findMaintenanceScript() {
-        const candidates = [
-            GLib.build_filenamev([this.path, '..', 'ubuntumaintenance.sh']),
-            GLib.build_filenamev([GLib.get_user_data_dir(), 'ubuntu-maintenance-indicator', 'ubuntumaintenance.sh']),
-        ];
-        for (const p of candidates) {
-            if (GLib.file_test(p, GLib.FileTest.IS_EXECUTABLE | GLib.FileTest.EXISTS)) {
-                return p;
-            }
-        }
-        return null;
-    }
-
-    _runMaintenanceScript() {
-        const scriptPath = this._findMaintenanceScript();
-        if (!scriptPath) {
-            Main.notify('Fehler', 'Wartungsskript ubuntumaintenance.sh wurde nicht gefunden.');
-            return;
-        }
-
-        const terminalCmd = this._terminalCommand();
-        const fullCmd = `${terminalCmd} bash -c "${scriptPath}; date > '${markerPath()}'; echo; read -r -p 'Fertig - Enter zum Schliessen ' _"`;
-        try {
-            GLib.spawn_command_line_async(fullCmd);
-        } catch (e) {
-            console.error(`[ubuntu-maintenance] Terminal spawn failed: ${e.message}`);
-            Main.notify('Fehler', `Terminal konnte nicht geöffnet werden: ${e.message}`);
-        }
-    }
-
-    _openLogsFolder() {
-        const logsDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'ubuntu-maintenance-indicator', 'logs']);
-        try {
-            GLib.mkdir_with_parents(logsDir, 0o755);
-            Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(logsDir, null), null);
-        } catch (e) {
-            console.error(`[ubuntu-maintenance] Open logs failed: ${e.message}`);
-        }
     }
 
     _killSnap(pkg) {
@@ -1780,7 +1918,8 @@ export default class UbuntuMaintenanceExtension extends Extension {
             const u = this._lastData?.updates ?? {};
             // ohne erzwungene AppImage-Abfrage: das Fenster hat den Zwischenspeicher gerade erneuert
             this._checkUpdateCategories(['apt', 'snap', 'flatpak', 'firmware',
-                ...(u.appimages?.available ? ['appimages'] : []), ...(u.gext?.available ? ['gext'] : [])], false);
+                ...(u.appimages?.available ? ['appimages'] : []), ...(u.gext?.available ? ['gext'] : []),
+                ...(u.workarounds?.available ? ['workarounds'] : [])], false);
             return GLib.SOURCE_REMOVE;
         });
     }

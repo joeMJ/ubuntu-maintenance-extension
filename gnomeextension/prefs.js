@@ -90,7 +90,7 @@ export default class UbuntuMaintenancePreferences extends ExtensionPreferences {
 
         // Terminal-Befehl
         const terminalRow = new Adw.EntryRow({
-            title: 'Terminal-Befehl für Wartungsläufe',
+            title: 'Terminal-Befehl',
             text: settings.get_string('terminal-command'),
         });
         settings.bind('terminal-command', terminalRow, 'text', Gio.SettingsBindFlags.DEFAULT);

@@ -37,7 +37,7 @@ install_file() {
     cp -f "$src" "$tmp" && mv -f "$tmp" "$dst"
 }
 for f in metadata.json extension.js stylesheet.css prefs.js updater.js startup.js \
-         maintenance_backend.py selfupdate.py update-window.js am_tool.py am-page.js; do
+         maintenance_backend.py workarounds.py selfupdate.py update-window.js am_tool.py am-page.js; do
     install_file "$SCRIPT_DIR/$f" "$TARGET_DIR/$f"
 done
 chmod +x "$TARGET_DIR/maintenance_backend.py" "$TARGET_DIR/selfupdate.py" "$TARGET_DIR/update-window.js" "$TARGET_DIR/am_tool.py"
@@ -57,16 +57,19 @@ for x in "$SCRIPT_DIR/schemas/"*.xml; do
 done
 glib-compile-schemas "$HOME/.local/share/glib-2.0/schemas"
 
-# Wartungsskript + Konfiguration (liegen im Repo-Stamm, eine Ebene über gnomeextension/)
-DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ubuntu-maintenance-indicator"
-if [ -f "$SCRIPT_DIR/../ubuntumaintenance.sh" ]; then
-    echo -e "${CYAN}Installiere Wartungsskript nach $DATA_DIR...${NC}"
-    mkdir -p "$DATA_DIR"
-    cp -f "$SCRIPT_DIR/../ubuntumaintenance.sh" "$DATA_DIR/"
-    chmod +x "$DATA_DIR/ubuntumaintenance.sh"
-    [ -f "$SCRIPT_DIR/../maintenance.json" ] && cp -f "$SCRIPT_DIR/../maintenance.json" "$DATA_DIR/"
-else
-    echo -e "${YELLOW}Hinweis: ubuntumaintenance.sh nicht gefunden (erwartet: $SCRIPT_DIR/..). Wartungsskript wird nicht installiert.${NC}"
+# Standard-Konfiguration (Freigabelisten für Ports/Prozesse) liegt im Extension-Ordner.
+# Eine Rechner-Konfiguration in ~/.config/ubuntu-maintenance-indicator/maintenance.json hat Vorrang.
+install_file "$SCRIPT_DIR/maintenance.json" "$TARGET_DIR/maintenance.json"
+
+# Frühere Versionen installierten das Wartungsskript ubuntumaintenance.sh nach ~/.local/share/...
+# Es wird nicht mehr gepflegt: alten Ordner in den Papierkorb legen (nicht endgültig löschen).
+OLD_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ubuntu-maintenance-indicator"
+if [ -f "$OLD_DATA_DIR/ubuntumaintenance.sh" ]; then
+    if command -v gio >/dev/null 2>&1 && gio trash "$OLD_DATA_DIR" 2>/dev/null; then
+        echo -e "${YELLOW}Hinweis: Altes Wartungsskript ($OLD_DATA_DIR) liegt jetzt im Papierkorb.${NC}"
+    else
+        echo -e "${YELLOW}Hinweis: Altes Wartungsskript liegt noch in $OLD_DATA_DIR (wird nicht mehr benutzt, kann gelöscht werden).${NC}"
+    fi
 fi
 
 # 4. Alten AppIndicator-Dienst deaktivieren (falls aktiv)

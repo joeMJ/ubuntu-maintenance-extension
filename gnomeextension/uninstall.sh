@@ -38,7 +38,7 @@ if [ -d "$EXT_DIR" ]; then
 fi
 if [ -d "$DATA_DIR" ]; then
     rm -rf "$DATA_DIR"
-    echo "Entfernt: $DATA_DIR (Wartungsskript, maintenance.json)"
+    echo "Entfernt: $DATA_DIR (altes Wartungsskript früherer Versionen)"
 fi
 
 if [ "$PURGE" -eq 1 ]; then

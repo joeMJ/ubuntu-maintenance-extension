@@ -394,6 +394,8 @@ function buildWindow(app) {
                     try { p.wait_finish(wr); } catch (e) { /* ignorieren */ }
                     const code = p.get_if_exited() ? p.get_exit_status() : -1;
                     logLine(`[Prozessende: Rückgabecode ${code}, Ergebniszeile ${resultCode === null ? 'nicht gesehen' : 'gesehen (' + resultCode + ')'}]`);
+                    // z. B. Clevis/TPM2 nach Firmware-Updates: nach dem Lauf noch einmal deutlich ins Protokoll
+                    for (const note of res.notes ?? []) logLine(`⚠ ${note}`);
                     const finishGood = f => {
                         const bad = f.length ? `Fehlgeschlagen: ${f.join(' · ')}. ` : '';
                         if (partial) finishRun(false, 'Teilweise aktualisiert', `${bad}${partial.count} Pakete wurden installiert, ${partial.open.length} bleiben offen: `
@@ -476,6 +478,7 @@ function buildWindow(app) {
         lines.push('• Einmalige Anmeldung für die Administrator-Schritte, Ablauf in diesem Fenster');
         lines.push('• Der Kernel-Schutz hat die Auswahl geprüft.');
         let body = lines.join('\n');
+        for (const note of res.notes ?? []) body = `ACHTUNG: ${note}\n\n` + body;
         if ((res.extra ?? []).length) body = `ACHTUNG: Gewählt ${sm.install}, installiert werden aber ${sm.total} Pakete.\napt braucht ${res.extra.length} weitere wegen Abhängigkeiten (z. B. gleiche Version zusammengehöriger Pakete):\n${res.extra.slice(0, 14).join(', ')}${res.extra.length > 14 ? ' …' : ''}\n\n` + body;
         const go = AUTORUN ? true : await confirmRun(body, res.script);
         if (!go) { backToOverview(); return; }

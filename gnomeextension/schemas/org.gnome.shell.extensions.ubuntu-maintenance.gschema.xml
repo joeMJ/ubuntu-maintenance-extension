@@ -50,7 +50,7 @@
     <key name="terminal-command" type="s">
       <default>'gnome-terminal --'</default>
       <summary>Terminal-Befehl</summary>
-      <description>Befehl zum Starten des interaktiven Wartungsskripts im Terminal.</description>
+      <description>Befehl zum Öffnen eines Terminals (z. B. für Selbst-Update, AppImage-Ausnahmen, rkhunter --propupd).</description>
     </key>
 
     <!-- Extension Update Settings -->

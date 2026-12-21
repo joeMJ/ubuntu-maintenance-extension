@@ -48,9 +48,9 @@ Native GNOME Shell Extension für Ubuntu 24.04+ (kompatibel mit GNOME 45, 46, 47
     * AppImage-Updates über AM (nur sichtbar, wenn `am` installiert ist): Versionsvergleich `/opt/<app>/version` gegen die aktuelle Quelle, Aktualisierung im Aktualisieren-Fenster (`am -u`). Das Ergebnis wird zwischengespeichert (Standard: 1× täglich, einstellbar stündlich bis wöchentlich; ein Klick auf die Zeile „AppImages (AM)“ im Menü fragt neu ab).
     * Statistik der installierten APT-Updates (letzte 7 Tage, letzte 6 Monate mit Durchschnitt pro Tag) samt Sicherheitsanteil, aus `/var/log/apt/history.log*`. Den Sicherheitsanteil belegen Paketquelle, ESM-Version oder das installierte Changelog; er ist eine Untergrenze (Kernel und Fremdquellen kennzeichnen das dort meist nicht). CLI: `maintenance_backend.py --update-stats`.
     * Hinweis auf anstehenden Kernel-/Systemneustart (`/var/run/reboot-required`).
+    * Hinweis auf ein neues Ubuntu-Release (`do-release-upgrade -c`, Einstellung in `/etc/update-manager/release-upgrades`, höchstens einmal am Tag abgefragt): Zeile „Ubuntu“ im Kopfbereich, nur wenn ein Upgrade angeboten wird. Das Upgrade selbst startet die Extension nicht. CLI: `maintenance_backend.py --release [--force]`.
   * **Wartungsaktionen**:
-    * 🚀 Starten des interaktiven Wartungsskripts `ubuntumaintenance.sh` im konfigurierten Terminal.
-    * 📂 Direktzugriff auf den Protokollordner (`~/.local/state/ubuntu-maintenance-indicator/logs`).
+    * „System aktualisieren …“ öffnet das Aktualisieren-Fenster (Auswahl, eine Anmeldung, Ablauf im Fenster). Das frühere Wartungsskript `ubuntumaintenance.sh` gibt es seit Version 24 nicht mehr; `install.sh` legt eine alte installierte Kopie in den Papierkorb.
     * 🔄 Sofortige Neuprüfung im Hintergrund (asynchron).
 * **Ruhiger Start nach Anmeldung/Entsperren**: GNOME Shell aktiviert die Extension bei jeder Anmeldung und jedem Entsperren neu. Das Menü baut deshalb sofort aus dem Ergebnis der letzten Prüfung auf (`~/.local/state/ubuntu-maintenance-indicator/last_check.json`), die erste neue Prüfung startet frühestens nach einer einstellbaren Wartezeit (Standard 240 s) und erst, wenn der Rechner ruhig ist (Linux-PSI: CPU- und I/O-Druck unter 10 %, sonst bis zu 5 Wiederholungen im Minutentakt). Manuelle Aktionen („Alles neu prüfen“, Klick auf „System-Updates“ oder eine einzelne Update-Zeile) laufen sofort.
 * **Native Libadwaita Preferences (`prefs.js`)**:
@@ -106,8 +106,47 @@ Die Einstellungsseite „AppImages (AM)“ (`am-page.js`, `am_tool.py`) arbeitet
 - **Umzug** der systemweiten AppImages aus `/opt` in den Benutzerordner. Das Entfernen der Systemversionen braucht eine Anmeldung (Skript vorher einsehbar).
 - **Benachrichtigungen von AM:** Ein Schalter blendet die Meldungen („… is updated!“) bei AppImage-Updates aus oder ein (`am --disable-notifications` / `--enable-notifications`, läuft als normaler Benutzer). Angezeigt wird, wie viele Updater noch melden; nicht beschreibbare Updater werden benannt.
 
-### Kernel-Schutz im Wartungsskript
-`ubuntumaintenance.sh` führt vor jedem `dist-upgrade` einen Trockenlauf aus (`apt-get -s dist-upgrade`). Würde dabei ein Kernel-Paket mit nicht erlaubtem Typ (z. B. `-gke`) installiert, wird `dist-upgrade` mit deutlicher Warnung übersprungen (mit `--ask` ist ein ausdrückliches Weitermachen möglich, Standard: Nein). Zusätzlich bietet das Skript an, `/etc/apt/preferences.d/no-cloud-kernels` anzulegen, eine APT-Sperre für Cloud-Kernel (`gke`, `gcp`, `aws`, `azure`, `oracle`, `ibm`, `kvm`).
+### Akku, Aufräumen und Firmware-Hinweise
+- **Akku:** Im Kopfbereich zeigt die Zeile „Akku“ die heutige Kapazität gegenüber der Nennkapazität und die Ladezyklen (aus `/sys/class/power_supply`). Unter 90 % ist sie orange (Hinweis, kein Defekt). Das Ausklapp-Fenster nennt Ladestand, Ladegrenzen und das Modell.
+- **Konfigurationsreste:** Pakete mit dpkg-Status `rc` (entfernt, Konfiguration noch da) erscheinen im Aktualisieren-Fenster unter „Aufräumen“ und werden mit `apt-get purge` entfernt (mit Trockenlauf wie das übrige Aufräumen).
+- **Clevis/TPM2:** Ist Clevis installiert, Secure Boot an und ein LUKS-Laufwerk vorhanden, warnen Bestätigung und Protokoll bei Firmware-Updates: Das automatische Entsperren kann danach scheitern, das Binding ist mit `clevis luks regen` zu erneuern. Ob wirklich ein TPM-Binding besteht, lässt sich ohne root nicht lesen; der Hinweis ist deshalb vorsorglich.
+
+### Workarounds überwachen
+Wer Behelfe gegen Hardware- oder Kernelfehler eingebaut hat, kann sie in `~/.config/ubuntu-maintenance-indicator/workarounds.json` eintragen. Die Zeile „Workarounds“ im Bereich System-Updates zeigt dann, ob das Problem gerade auftritt und ob die eigentliche Lösung erschienen ist. Ohne diese Datei erscheint die Zeile nicht. Die Datei beschreibt nur, *was* geprüft wird. Befehle werden aus ihr nicht ausgeführt.
+
+| Prüfart (`type`) | prüft | Angaben |
+|---|---|---|
+| `file` | Behelf vorhanden (und ausführbar) | `path`, `executable` |
+| `journal` | Meldung im aktuellen Boot | `pattern`, `kernel`, `level` (`info`/`warn`/`alert`) |
+| `suspend` | Scheitert der Standby an einem Treiber? | `device_pattern`, `reset_pattern` (Zeile nach dem Neuladen des Treibers) |
+| `kernel_changelog` | neue passende Einträge im Changelog des neuesten installierten Kernels | `pattern`, `flavour`, `baseline_kernel` |
+| `apt_index` | Paket in einem Paketarchiv (alle Zweige mit Präfix) | `base`, `branch_prefix`, `package` |
+| `github_release` | neues Release eines Projekts | `repo`, `baseline_tag` |
+| `process` | Programm läuft mit Option (genau einmal) | `name`, `arg` |
+| `package_version` | installierte Paketversion geändert | `package`, `baseline_version` |
+
+Die Farben bedeuten: Grau = wartet, Blau = „Lösung prüfen“, Orange = Warnung (z. B. der Behelf fehlt), Rot = Problem aktiv. „Lösung prüfen“ ist nur ein Hinweis, kein Beweis. Den Behelf erst nach einem eigenen Test entfernen. Netzabfragen (`apt_index`, `github_release`) laufen höchstens einmal am Tag, ein Klick auf die Zeile prüft sofort. Kommandozeile: `python3 maintenance_backend.py --workarounds-text [--force]`.
+
+```json
+{ "workarounds": [ {
+  "id": "bt-standby",
+  "title": "Bluetooth blockiert den Standby (btintel_pcie)",
+  "workaround": "Schlaf-Hook entlädt den Treiber vor dem Standby",
+  "waiting_for": "Kernel mit den PM-Korrekturen für btintel_pcie",
+  "when_fixed": "Hook entfernen und Standby testen",
+  "checks": [
+    { "type": "file", "label": "Schlaf-Hook", "path": "/usr/lib/systemd/system-sleep/btintel-pcie", "executable": true },
+    { "type": "suspend", "label": "Standby", "device_pattern": "btintel_pcie", "reset_pattern": "Bluetooth: hci0: Device booted in" },
+    { "type": "kernel_changelog", "label": "Korrektur im Kernel", "baseline_kernel": "7.0.0-44",
+      "pattern": "btintel_pcie.*(suspend|resume|power)" }
+  ] } ] }
+```
+
+### Kernel-Schutz im Aktualisieren-Fenster
+Das Fenster simuliert die gewählte Installation (`apt-get -s install …`) und prüft das Ergebnis erneut direkt vor dem Lauf. Würde ein Kernel-Paket mit nicht erlaubtem Typ (z. B. `-gke`, `-oem`) installiert oder fehlt das NVIDIA-Modulpaket zu einem neuen Kernel, wird nichts installiert. Erlaubte Typen: `allowed_kernel_flavours` (Standard `generic`). Dauerhaft lassen sich fremde Kernel-Typen mit einer APT-Sperre (`/etc/apt/preferences.d/`, Priorität -1) ausschließen; die legt die Extension nicht selbst an.
+
+### Konfiguration (`maintenance.json`)
+Die mitgelieferte `maintenance.json` im Extension-Ordner enthält die Standard-Freigaben für Ports und Prozesse. Eine Rechner-Konfiguration in `~/.config/ubuntu-maintenance-indicator/maintenance.json` hat Vorrang und ersetzt sie vollständig (nicht zusammengeführt): am besten als Kopie der mitgelieferten Datei anlegen und dort ergänzen.
 
 ### Release veröffentlichen (Maintainer)
 `version` in `gnomeextension/metadata.json` erhöhen, committen, dann `git tag vN && git push origin vN`. Der Workflow `.github/workflows/release.yml` baut Archiv und Prüfsumme und legt das Release an.
@@ -119,7 +158,7 @@ Die Einstellungsseite „AppImages (AM)“ (`am-page.js`, `am_tool.py`) arbeitet
 Für Apps mit GitHub-Quelle fragt AM die GitHub-API ab. Ohne Anmeldung erlaubt GitHub nur 60 Anfragen pro Stunde und IP-Adresse (geteilt mit allen Rechnern und Containern hinter derselben IP). Betroffene Apps erscheinen dann als „nicht prüfbar“; der Zwischenspeicher und das einstellbare Prüfintervall verringern die Zahl der Anfragen. Zusätzlich kann AM einen kostenlosen GitHub-Token nutzen (5000 Anfragen pro Stunde):
 
 1. Auf GitHub einen *Fine-grained personal access token* erzeugen: Ablaufdatum wählen, „Repository access“ = „Public repositories (read-only)“, keine weiteren Berechtigungen.
-2. Im Terminal eintragen: `am apikey github_pat_…` (das Wartungsskript fragt bei erkanntem Limit danach).
+2. Im Terminal eintragen: `am apikey github_pat_…`.
 
 AM speichert den Token im Klartext (`~/.local/share/AM/ghapikey.txt` und in den AM-Updater-Dateien unter `/opt`). Die Extension selbst speichert keinen Token. Er läuft ab und muss dann erneuert werden. Den Token nie weitergeben oder in ein Repository legen.
 

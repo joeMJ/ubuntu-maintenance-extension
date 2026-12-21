@@ -5,38 +5,6 @@
     "notify_on_security_alert": true,
     "terminal_command": "gnome-terminal --"
   },
-  "apps": [
-    {
-      "name": "Brave",
-      "pkg": "brave-browser",
-      "repo_kw": "brave.com",
-      "is_snap_target": "false"
-    },
-    {
-      "name": "Firefox",
-      "pkg": "firefox",
-      "repo_kw": "mozilla.org|mozillateam",
-      "is_snap_target": "true"
-    },
-    {
-      "name": "Opera",
-      "pkg": "opera-stable",
-      "repo_kw": "opera.com",
-      "is_snap_target": "false"
-    },
-    {
-      "name": "Thunderbird",
-      "pkg": "thunderbird",
-      "repo_kw": "mozillateam",
-      "is_snap_target": "true"
-    },
-    {
-      "name": "KeePassXC",
-      "pkg": "keepassxc",
-      "repo_kw": "phoerious",
-      "is_snap_target": "true"
-    }
-  ],
   "security": {
     "allowed_ports": [
       { "port": 22, "protocol": "tcp", "service": "SSH" },
