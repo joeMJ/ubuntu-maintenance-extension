@@ -812,17 +812,38 @@ export default class UbuntuMaintenanceExtension extends Extension {
 
         } else if (type === 'release') {
             const rel = data.release || {};
-            this._addSidecarHeader(sidecar, 'software-update-available-symbolic', 'Neues Ubuntu-Release',
-                `${rel.release || '?'} wird angeboten`, textColor, dimmedColor);
             const wa = (data.updates || {}).workarounds || {};
-            const waiting = (wa.entries || []).length;
-            const lines = [
-                'Laut „do-release-upgrade -c“ steht ein Upgrade bereit',
-                '(Einstellung in /etc/update-manager/release-upgrades).',
-                'Die Extension startet kein Release-Upgrade. Vorher sichern,',
-                'dann von Hand: sudo do-release-upgrade',
-                'Abfrage höchstens einmal am Tag.',
-            ];
+            const waiting = rel.state === 'available' ? (wa.entries || []).length : 0;
+            let lines;
+            if (rel.state === 'available') {
+                this._addSidecarHeader(sidecar, 'software-update-available-symbolic', 'Neues Ubuntu-Release',
+                    `${rel.release || '?'} wird angeboten (läuft: ${rel.running_name || '?'})`, textColor, dimmedColor);
+                lines = [
+                    'Laut „do-release-upgrade -c“ steht ein Upgrade bereit',
+                    '(Einstellung in /etc/update-manager/release-upgrades).',
+                    'Die Extension startet kein Release-Upgrade. Vorher sichern,',
+                    'dann von Hand: sudo do-release-upgrade',
+                    'Abfrage höchstens einmal am Tag.',
+                ];
+            } else if (rel.state === 'none') {
+                this._addSidecarHeader(sidecar, 'distributor-logo-symbolic', 'Ubuntu-Release',
+                    `${rel.running_name || '?'} ist aktuell`, textColor, dimmedColor);
+                lines = [
+                    'Laut „do-release-upgrade -c“ gibt es kein neueres Release',
+                    '(Einstellung in /etc/update-manager/release-upgrades;',
+                    'Standard bei LTS: nur das nächste LTS, ab dessen .1).',
+                    'Abfrage höchstens einmal am Tag, nach einem Release-',
+                    'Upgrade sofort neu.',
+                ];
+            } else {
+                this._addSidecarHeader(sidecar, 'distributor-logo-symbolic', 'Ubuntu-Release',
+                    `${rel.running_name || '?'}, Prüfung nicht möglich`, textColor, dimmedColor);
+                lines = [
+                    `Die Abfrage „do-release-upgrade -c“ ist gescheitert:`,
+                    String(rel.error || 'unbekannter Fehler').slice(0, 60),
+                    'Neuer Versuch frühestens nach einer Stunde.',
+                ];
+            }
             if (waiting) lines.push(`Achtung: ${waiting} Workaround(s) eingetragen,`, 'vor dem Upgrade die Zeile „Workarounds“ prüfen.');
             for (const t of lines) {
                 const l = new St.Label({ text: t, style: `color: ${t.startsWith('Achtung') || t.startsWith('vor dem') ? statusOrange : dimmedColor}; font-size: 11px; margin-top: 2px;` });
@@ -994,7 +1015,7 @@ export default class UbuntuMaintenanceExtension extends Extension {
                 }));
                 if (pkgs.length > 0) {
                     listContainer.add_child(new St.Label({
-                        text: `Auslösende Pakete:\n• ${pkgs.join('\n• ')}`,
+                        text: `Auslöser:\n• ${pkgs.join('\n• ')}`,
                         style: `color: ${textColor}; font-size: 11px;`,
                     }));
                 }
@@ -1140,7 +1161,9 @@ export default class UbuntuMaintenanceExtension extends Extension {
     // Zeitpunkt der letzten Prüfung eines Bereichs als 'TT.MM. HH:MM' (Teilprüfung, sonst Vollprüfung)
     _checkedAtText(type) {
         const data = this._lastData || {};
-        const iso = (data.checked_at && data.checked_at[type]) || data.timestamp;
+        // Die Release-Abfrage hat einen eigenen Zwischenspeicher (24 h), deshalb deren Zeitpunkt.
+        const own = type === 'release' && data.release ? data.release.checked_at : null;
+        const iso = own || (data.checked_at && data.checked_at[type]) || data.timestamp;
         if (!iso) return '';
         const dt = new Date(iso);
         if (isNaN(dt.getTime())) return '';
@@ -1362,18 +1385,24 @@ export default class UbuntuMaintenanceExtension extends Extension {
             card1Box.add_child(batRow);
         }
 
-        // Zeile 5: neues Ubuntu-Release (nur wenn do-release-upgrade eines anbietet)
+        // Zeile 5: Ubuntu-Release (laufende Version, neues Release laut do-release-upgrade -c)
         const rel = data.release || {};
-        if (rel.state === 'available') {
+        if (rel.state === 'available' || rel.running_name) {
             const relRow = new St.BoxLayout({
                 vertical: false, y_align: Clutter.ActorAlign.CENTER, reactive: true, can_focus: true, track_hover: true,
                 style_class: 'maint-interactive-row', style: 'margin-left: 18px; margin-top: 2px;',
             });
-            relRow.add_child(new St.Icon({ icon_name: 'software-update-available-symbolic', icon_size: 12,
-                style: `margin-right: 5px; color: ${statusBlue};` }));
+            let icon = 'distributor-logo-symbolic', color = dimmedColor, text = `{${rel.running_name}}`, extra = '  Release-Prüfung nicht möglich';
+            if (rel.state === 'available') {
+                icon = 'software-update-available-symbolic'; color = statusBlue; text = `{${rel.release} verfügbar}`; extra = '';
+            } else if (rel.state === 'none') {
+                color = statusGreen; text = `{${rel.running_name} aktuell}`; extra = '';
+            }
+            relRow.add_child(new St.Icon({ icon_name: icon, icon_size: 12, style: `margin-right: 5px; color: ${color};` }));
             relRow.add_child(new St.Label({ text: 'Ubuntu: ', style: `color: ${dimmedColor}; font-size: 11px;` }));
-            relRow.add_child(new St.Label({ text: `{${rel.release} verfügbar}`,
-                style: `font-size: 11px; font-weight: bold; color: ${statusBlue};` }));
+            relRow.add_child(new St.Label({ text, style: `font-size: 11px; font-weight: bold; color: ${color};` }));
+            if (extra)
+                relRow.add_child(new St.Label({ text: extra, style: `color: ${dimmedColor}; font-size: 11px;` }));
             relRow.connect('enter-event', () => { this._showHoverSidecar('release', relRow, isDark); return Clutter.EVENT_PROPAGATE; });
             relRow.connect('leave-event', () => { this._hideHoverSidecar(); return Clutter.EVENT_PROPAGATE; });
             card1Box.add_child(relRow);

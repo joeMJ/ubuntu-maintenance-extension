@@ -820,10 +820,38 @@ def check_firmware():
         pass
     return result
 
+NVIDIA_MODULE_VERSION = "/sys/module/nvidia/version"
+
+def nvidia_pending(module_file=NVIDIA_MODULE_VERSION, dpkg_out=None):
+    """Neuer NVIDIA-Treiber installiert, aber noch das alte Kernelmodul geladen? Setzt keine reboot-required-Datei.
+    Liefert einen Hinweistext oder None (auch ohne geladenes Modul oder ohne Paketangaben)."""
+    try:
+        with open(module_file, "r") as f:
+            loaded = f.read().strip()
+    except OSError:
+        return None
+    if dpkg_out is None:
+        try:
+            dpkg_out = subprocess.run(
+                ["dpkg-query", "-W", "-f", "${Package}\t${Version}\t${db:Status-Status}\n", "libnvidia-compute-*"],
+                capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+    installed = set()
+    for line in dpkg_out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[2] == "installed" and re.fullmatch(r"libnvidia-compute-\d+(-server)?", parts[0]):
+            # "1:595.112.13-0ubuntu0.26.04.1" -> "595.112.13"
+            installed.add(parts[1].split(":")[-1].split("-")[0])
+    if not loaded or not installed or loaded in installed:
+        return None
+    return f"NVIDIA-Treiber {sorted(installed)[-1]}, geladen {loaded}"
+
 def check_reboot():
     reboot_file = "/var/run/reboot-required"
-    if os.path.isfile(reboot_file):
-        pkgs = []
+    required = os.path.isfile(reboot_file)
+    pkgs = []
+    if required:
         pkgs_file = "/var/run/reboot-required.pkgs"
         if os.path.isfile(pkgs_file):
             try:
@@ -831,8 +859,11 @@ def check_reboot():
                     pkgs = [l.strip() for l in f if l.strip()]
             except Exception:
                 pass
-        return {"required": True, "packages": pkgs}
-    return {"required": False, "packages": []}
+    nvidia = nvidia_pending()
+    if nvidia:
+        required = True
+        pkgs.append(nvidia)
+    return {"required": required, "packages": pkgs}
 
 BATTERY_SOH_WARN = 90   # unter diesem Anteil der Nennkapazität gilt der Akku als gealtert (wie im früheren Wartungsskript)
 
@@ -857,20 +888,66 @@ RELEASE_INTERVAL = 24 * 3600   # Netzabfrage höchstens einmal am Tag
 RELEASE_RETRY = 3600           # nach einem Fehler frühestens nach einer Stunde
 
 
+def _running_version():
+    """VERSION_ID aus /etc/os-release (z. B. '26.04'), leer wenn nicht lesbar."""
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VERSION_ID="):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return ""
+
+
+def _version_newer(offered, running):
+    """True, wenn das angebotene Release (z. B. '26.04.1 LTS') neuer ist als das laufende (z. B. '24.04').
+    Verglichen werden Jahr und Monat; ohne lesbare Versionen True (lieber anzeigen als verschlucken)."""
+    a = re.match(r"(\d+)\.(\d+)", offered or "")
+    b = re.match(r"(\d+)\.(\d+)", running or "")
+    if not a or not b:
+        return True
+    return (int(a.group(1)), int(a.group(2))) > (int(b.group(1)), int(b.group(2)))
+
+
+def _running_name():
+    """Laufende Version zur Anzeige, z. B. '26.04.1 LTS' (VERSION aus /etc/os-release ohne Codenamen)."""
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VERSION="):
+                    return re.sub(r"\s*\(.*\)\s*$", "", line.split("=", 1)[1].strip().strip('"'))[:40]
+    except OSError:
+        pass
+    return ""
+
+
 def check_release(force=False):
+    """Wie _check_release, ergänzt um die laufende Version zur Anzeige (immer frisch, auch aus dem Speicher)."""
+    res = dict(_check_release(force))
+    res["running_name"] = _running_name()
+    return res
+
+
+def _check_release(force=False):
     """Neues Ubuntu-Release laut do-release-upgrade -c (Einstellung in /etc/update-manager/release-upgrades).
     Fragt changelogs.ubuntu.com ab, deshalb mit Zwischenspeicher. Rückgabe: {state: none|available|unknown, ...}."""
     path = os.path.join(get_state_dir(), "release_check.json")
     now = time.time()
+    running = _running_version()
     try:
         with open(path, encoding="utf-8") as f:
             cached = json.load(f)
         age = now - cached.get("checked", 0)
-        if not force and age < (RELEASE_RETRY if cached.get("state") == "unknown" else RELEASE_INTERVAL):
+        # Nach einem Release-Upgrade (andere Version) ist der gespeicherte Stand wertlos, ebenso ein
+        # "angebotenes" Release, das nicht neuer ist als das laufende.
+        stale = (cached.get("running") != running
+                 or (cached.get("state") == "available" and not _version_newer(cached.get("release", ""), running)))
+        if not force and not stale and age < (RELEASE_RETRY if cached.get("state") == "unknown" else RELEASE_INTERVAL):
             return cached
     except (OSError, ValueError):
         pass
-    res = {"state": "unknown", "release": "", "checked": now,
+    res = {"state": "unknown", "release": "", "running": running, "checked": now,
            "checked_at": datetime.now().isoformat(timespec="seconds")}
     if not shutil.which("do-release-upgrade"):
         res["error"] = "do-release-upgrade fehlt (Paket ubuntu-release-upgrader-core)"
@@ -881,7 +958,8 @@ def check_release(force=False):
             m = re.search(r"New release '([^']{1,40})' available", r.stdout)
             if m:
                 res.update(state="available", release=m.group(1))
-            elif r.returncode == 1 and "No new release" in (r.stdout + r.stderr):
+            elif r.returncode == 1 and re.search(r"No new release|no development version of an LTS available",
+                                                 r.stdout + r.stderr, re.I):
                 res["state"] = "none"
             elif r.returncode == 1 and not (r.stdout + r.stderr).strip():
                 res["state"] = "none"

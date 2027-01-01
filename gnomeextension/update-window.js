@@ -48,7 +48,8 @@ const AUTH_HINT = {
 const RUNNABLE = new Set(['apt', 'phased', 'kernel', 'snap', 'firmware', 'cleanup', 'flatpak', 'gext', 'appimages']);
 // Ohne root, als normaler Benutzer ausgeführt (kein pkexec)
 const USER_PREFIXES = ['flatpak:', 'gext:', 'gextrepair:', 'appimage:'];
-const FAKE_USER = GLib.getenv('UM_WINDOW_USERFAKE');  // nur Test: statt der echten Befehle 'echo'
+const FAKE_USER = GLib.getenv('UM_WINDOW_USERFAKE');
+const DEBUG_LIVE = !!GLib.getenv('UM_WINDOW_DEBUG_LIVE');  // nur Test: lebende Zeile zusätzlich auf stdout  // nur Test: statt der echten Befehle 'echo'
 // Ergebnisse, nach denen sich der Stand geändert haben kann (dann wird neu geprüft)
 const RECHECK_AFTER = new Set(['Fertig', 'Nicht alles aktualisiert', 'Beendet, Ergebnis nicht gemeldet', 'Nicht vollständig durchgelaufen', 'Pakete nicht geladen', 'Teilweise aktualisiert']);
 
@@ -148,10 +149,36 @@ function buildWindow(app) {
     let signalPending = false;   // Lauf beendet, Extension noch nicht benachrichtigt
     let lastPlan = null;   // frisch geprüfter Stand nach einem Lauf (wird beim Zurückgehen angezeigt)
 
+    // Eine "lebende" letzte Zeile (Download-Fortschritt, "läuft noch …") wird überschrieben statt angehängt;
+    // normale Zeilen landen davor. liveMark steht am Anfang der lebenden Zeile (rechte Schwerkraft).
+    let liveMark = null;
+    function scrollEnd() {
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => { const a = logScroll.get_vadjustment(); a.set_value(a.get_upper() - a.get_page_size()); return GLib.SOURCE_REMOVE; });
+    }
     function logLine(text) {
         const buf = logView.get_buffer();
+        if (liveMark) {
+            // vor der lebenden Zeile einfügen und die Marke dahinter setzen
+            const off = buf.get_iter_at_mark(liveMark).get_offset();
+            buf.insert(buf.get_iter_at_offset(off), text + '\n', -1);
+            buf.move_mark(liveMark, buf.get_iter_at_offset(off + [...(text + '\n')].length));
+        } else buf.insert(buf.get_end_iter(), text + '\n', -1);
+        scrollEnd();
+    }
+    function setLive(text) {
+        const buf = logView.get_buffer();
+        if (liveMark) buf.delete(buf.get_iter_at_mark(liveMark), buf.get_end_iter());
+        else liveMark = buf.create_mark(null, buf.get_end_iter(), true);   // linke Schwerkraft: bleibt vor dem neuen Text
         buf.insert(buf.get_end_iter(), text + '\n', -1);
-        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => { const a = logScroll.get_vadjustment(); a.set_value(a.get_upper() - a.get_page_size()); return GLib.SOURCE_REMOVE; });
+        if (DEBUG_LIVE) print('LIVE ' + text);
+        scrollEnd();
+    }
+    function clearLive(keep = false) {
+        if (!liveMark) return;
+        const buf = logView.get_buffer();
+        if (!keep) buf.delete(buf.get_iter_at_mark(liveMark), buf.get_end_iter());
+        buf.delete_mark(liveMark);
+        liveMark = null;
     }
 
     function showRunView(titleText, sub) {
@@ -216,6 +243,7 @@ function buildWindow(app) {
             const t = plan.totals ?? {};
             const open = ['apt', 'phased', 'kernel', 'snap', 'flatpak', 'firmware', 'gext', 'appimages'].reduce((n, k) => n + (t[k] ?? 0), 0);
             logLine(open === 0 ? '   ✔ Alle Bereiche sind auf dem neuesten Stand.' : `   ℹ Noch ausstehend: ${open} (siehe Übersicht).`);
+            if (plan.reboot?.required) logLine(`   ⚠ Neustart erforderlich: ${(plan.reboot.packages ?? []).join(', ')}`);
         } catch (e) {
             lastPlan = null;
             logLine(`   ✘ Neuprüfung fehlgeschlagen: ${e.message}. „Zurück zur Übersicht“ prüft erneut.`);
@@ -264,25 +292,105 @@ function buildWindow(app) {
         return FAKE_USER ? steps.map(s => ({ ...s, retryArgv: undefined, expect: undefined, argv: ['/bin/sh', '-c', 'echo FAKE "$@"', 'x', ...s.argv] })) : steps;
     }
 
+    // Fortschrittsbalken von wget (überschreibt seine Zeile mit \r):
+    // "Linphone-6.2.6-x86_64.AppImage  45%[=====>   ]  89,90M  1,01MB/s    eta 1m 50s"
+    const WGET_RE = /(\d{1,3})%\[[^\]]*\]\s+([\d.,]+[KMGT]?)\s*(?:([\d.,]+\s*[KMGT]?B\/s))?(?:\s+(eta|in)\s+([\dhms ]+))?/;
+    // Ohne Terminal ignoriert wget "--progress=bar" und schreibt stattdessen Punktzeilen:
+    // "   100K .......... .......... ..........  5% 1,21M 2m10s"  (letzte Zeile: "100% 2,30M=87s")
+    const WGET_DOT_RE = /^\s*\d+K[ .]*?(\d{1,3})%\s+([\d.,]+)([KMGT])(?:(=)|\s+)([\dhms.,]+)/;
+    const QUIET_AFTER = 20;   // Sekunden ohne Ausgabe, ab dann "läuft noch …"
+    const mmss = sec => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+
     let lastOutput = '';
     function runOne(argv) {
         lastOutput = '';
         return new Promise(resolve => {
             let proc;
             try {
-                proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE);
+                // TERM=dumb: AM ruft tput auf; ohne Terminal meldet es sonst "No value for $TERM".
+                const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE });
+                launcher.setenv('TERM', 'dumb', true);
+                proc = launcher.spawnv(argv);
             } catch (e) { logLine('Start fehlgeschlagen: ' + e.message); resolve(-1); return; }
-            const stream = new Gio.DataInputStream({ base_stream: proc.get_stdout_pipe(), close_base_stream: true });
-            const loop = () => stream.read_line_async(GLib.PRIORITY_DEFAULT, null, (src, r) => {
-                let bytes = null;
-                try { [bytes] = src.read_line_finish(r); } catch (e) { bytes = null; }
-                if (bytes === null) {
-                    proc.wait_async(null, (p, wr) => { try { p.wait_finish(wr); } catch (e) { /* ignorieren */ } resolve(p.get_if_exited() ? p.get_exit_status() : -1); });
+            const start = GLib.get_monotonic_time();
+            let lastActivity = start;
+            let liveIsProgress = false;
+            const decoder = new TextDecoder('utf-8', { fatal: false });
+            let pending = new Uint8Array(0);
+            const clean = b => decoder.decode(b).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+
+            let lastProgress = '';
+            const heartbeat = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
+                const now = GLib.get_monotonic_time();
+                const quiet = (now - lastActivity) / 1e6;
+                if (quiet < QUIET_AFTER) return GLib.SOURCE_CONTINUE;
+                if (liveIsProgress) setLive(`${lastProgress}  – seit ${mmss(quiet)} keine neuen Daten`);
+                else setLive(`   läuft noch … (seit ${mmss((now - start) / 1e6)})`);
+                return GLib.SOURCE_CONTINUE;
+            });
+
+            // Ein Stück Text bis \r (überschriebene Zeile) oder \n (fertige Zeile)
+            const handle = (text, overwritten) => {
+                const m = WGET_RE.exec(text);
+                if (m) {
+                    lastActivity = GLib.get_monotonic_time();
+                    const parts = [`${m[2]}`];
+                    if (m[3]) parts.push(m[3].replace(/\s+/g, ''));
+                    if (m[5] && m[5].trim()) parts.push(m[4] === 'eta' ? `noch ${m[5].trim()}` : `Dauer ${m[5].trim()}`);
+                    liveIsProgress = true;
+                    lastProgress = `   Download: ${m[1]} % (${parts.join(', ')})`;
+                    setLive(lastProgress);
                     return;
                 }
-                const line = new TextDecoder('utf-8', { fatal: false }).decode(bytes).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '');
-                lastOutput += line + '\n';
-                if (line.trim() && !/\d+%|^[\s-]+$|^\s*\d+K /.test(line)) logLine('   ' + line);
+                const d = WGET_DOT_RE.exec(text);
+                if (d) {
+                    lastActivity = GLib.get_monotonic_time();
+                    liveIsProgress = true;
+                    // Die Rate der Schlusszeile ist bei sehr schnellen Downloads unsinnig, dort nur die Dauer
+                    lastProgress = d[4] ? `   Download: ${d[1]} % (Dauer ${d[5]})`
+                        : `   Download: ${d[1]} % (${d[2]} ${d[3]}B/s, noch ${d[5]})`;
+                    setLive(lastProgress);
+                    return;
+                }
+                if (overwritten || !text.trim()) return;      // sonstige überschriebene Zwischenstände weglassen
+                lastActivity = GLib.get_monotonic_time();
+                lastOutput += text + '\n';
+                if (/^[\s-]+$|^\s*\d+K /.test(text)) return;
+                if (liveMark) {
+                    // Download-Stand an seiner Stelle festschreiben, "läuft noch …" verschwinden lassen
+                    if (liveIsProgress) setLive(lastProgress);
+                    clearLive(liveIsProgress);
+                    liveIsProgress = false;
+                }
+                logLine('   ' + text);
+            };
+
+            const finish = () => {
+                if (pending.length) handle(clean(pending), false);
+                GLib.source_remove(heartbeat);
+                if (liveIsProgress) setLive(lastProgress);   // letzter Download-Stand ohne "keine neuen Daten"
+                clearLive(liveIsProgress);   // Download-Stand bleibt stehen, "läuft noch" verschwindet
+                proc.wait_async(null, (p, wr) => { try { p.wait_finish(wr); } catch (e) { /* ignorieren */ } resolve(p.get_if_exited() ? p.get_exit_status() : -1); });
+            };
+
+            const stream = proc.get_stdout_pipe();
+            const loop = () => stream.read_bytes_async(8192, GLib.PRIORITY_DEFAULT, null, (src, r) => {
+                let gb = null;
+                try { gb = src.read_bytes_finish(r); } catch (e) { gb = null; }
+                const chunk = gb ? gb.toArray() : null;
+                if (!chunk || chunk.length === 0) { finish(); return; }
+                const buf = new Uint8Array(pending.length + chunk.length);
+                buf.set(pending); buf.set(chunk, pending.length);
+                let from = 0;
+                for (let i = 0; i < buf.length; i++) {
+                    if (buf[i] === 10 || buf[i] === 13) {
+                        handle(clean(buf.subarray(from, i)), buf[i] === 13);
+                        from = i + 1;
+                    }
+                }
+                pending = buf.slice(from);
+                // wget schreibt "\r" an den Zeilenanfang: der aktuelle Stand steht im noch offenen Rest
+                if (pending.length && WGET_RE.test(clean(pending))) handle(clean(pending), true);
                 loop();
             });
             loop();
@@ -669,6 +777,7 @@ function buildWindow(app) {
         const snapshot = new Gtk.Snapshot();
         paintable.snapshot(snapshot, w, h);
         const node = snapshot.to_node();
+        if (!node) { GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => { screenshot(); return GLib.SOURCE_REMOVE; }); return; }
         const texture = win.get_native().get_renderer().render_texture(node, null);
         texture.save_to_png(SHOT);
         print(`Screenshot: ${SHOT} (${w}x${h}), Auswahlfelder: ${checks.size}`);
